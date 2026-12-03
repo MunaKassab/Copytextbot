@@ -1,331 +1,458 @@
-import logging
-import re
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    CopyTextButton,
-)
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    ContextTypes,
-    filters,
-)
+const OWNER_ID = 5054224811;
+const CHANNEL_ID = -1005765336378;
+const GROUP_ID = -1002025273561;
 
-# ================= CONFIGURATION =================
+const GROUP_LINK = "https://t.me/Filmeduniya_Bot";
+const SEARCH_LINK = "https://t.me/Filme_01_Adda_Bot";
 
-TOKEN = ""
+const MAX_POSTS = 50;
 
-OWNER_ID = 5054224811
-CHANNEL_ID = -1005765336378
-GROUP_ID = -1002025273561
+async function telegram(env, method, data = {}) {
+  const response = await fetch(
+    `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    }
+  );
 
-GROUP_LINK = "https://t.me/Filmeduniya_Bot"
-SEARCH_LINK = "https://t.me/Filme_01_Adda_Bot"
+  const result = await response.json();
 
-MAX_POSTS = 50
+  if (!result.ok) {
+    throw new Error(result.description || "Telegram API error");
+  }
 
-# =================================================
+  return result.result;
+}
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-
-logger = logging.getLogger(__name__)
-
-user_batches = {}
-
-
-# ================ START COMMAND ==================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "👋 Welcome to Filme Duniya Bot!\n\n"
-        "📌 Available Commands:\n\n"
-        "/start - Welcome to Bot\n"
-        "/post - Start 50 Posts Batch\n"
-        "/done - Complete and Publish Batch\n"
-        "/cancel - Cancel Current Batch"
+async function initializeDB(db) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS bot_batches (
+      owner_id INTEGER PRIMARY KEY,
+      status TEXT NOT NULL
     )
+  `).run();
 
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS bot_posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_id INTEGER NOT NULL,
+      photo TEXT NOT NULL,
+      caption TEXT NOT NULL
+    )
+  `).run();
 
-# ================ MOVIE TITLE ====================
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS processed_updates (
+      update_id INTEGER PRIMARY KEY
+    )
+  `).run();
+}
 
-def extract_movie_name(caption):
-    if not caption:
-        return "Movie"
+function extractMovieName(caption) {
+  if (!caption) return "Movie";
 
-    # First non-empty caption line
-    for line in caption.splitlines():
-        name = line.strip()
+  for (const line of caption.split("\n")) {
+    let name = line.trim();
 
-        if not name:
-            continue
+    if (!name) continue;
 
-        # Remove hashtag and everything after it
-        name = name.split("#", 1)[0].strip()
+    name = name.split("#")[0].trim();
 
-        # Remove trailing emojis and symbols
-        name = re.sub(r"[^\w\s.-]+$", "", name).strip()
+    name = name.replace(/[^\p{L}\p{N}_\s.-]+$/u, "").trim();
 
-        # Remove trailing punctuation
-        name = name.rstrip(" ._-")
+    name = name.replace(/[ ._-]+$/, "");
 
-        return name or "Movie"
+    return name || "Movie";
+  }
 
-    return "Movie"
+  return "Movie";
+}
 
+function movieButtons(title) {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "📋 Copy Movie Name",
+          copy_text: { text: title }
+        }
+      ],
+      [
+        {
+          text: "👥 Open Group",
+          url: GROUP_LINK
+        },
+        {
+          text: "🚀 Search Now",
+          url: SEARCH_LINK
+        }
+      ]
+    ]
+  };
+}
 
-# ================ POST BUTTONS ===================
+async function sendMessage(env, chatId, text, extra = {}) {
+  return telegram(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    ...extra
+  });
+}
 
-def movie_buttons(title):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "📋 Copy Movie Name",
-                copy_text=CopyTextButton(text=title)
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "👥 Open Group",
-                url=GROUP_LINK
-            ),
-            InlineKeyboardButton(
-                "🚀 Search Now",
-                url=SEARCH_LINK
-            )
+async function start(env, chatId) {
+  await telegram(env, "setMyCommands", {
+    commands: [
+      { command: "start", description: "Welcome to Bot" },
+      { command: "post", description: "Start up to 50 movie posts" },
+      { command: "done", description: "Complete and publish batch" },
+      { command: "cancel", description: "Cancel current batch" }
+    ]
+  });
+
+  await sendMessage(
+    env,
+    chatId,
+    "👋 Welcome to Filme Duniya Bot!\n\n" +
+    "📌 Available Commands:\n\n" +
+    "/start - Welcome to Bot\n" +
+    "/post - Start 50 Posts Batch\n" +
+    "/done - Complete and Publish Batch\n" +
+    "/cancel - Cancel Current Batch"
+  );
+}
+
+async function post(env, chatId) {
+  await env.DB.prepare(`
+    INSERT INTO bot_batches (owner_id, status)
+    VALUES (?, 'collecting')
+    ON CONFLICT(owner_id)
+    DO UPDATE SET status = 'collecting'
+  `).bind(OWNER_ID).run();
+
+  await env.DB.prepare(`
+    DELETE FROM bot_posts WHERE owner_id = ?
+  `).bind(OWNER_ID).run();
+
+  await sendMessage(
+    env,
+    chatId,
+    "✅ Batch Started!\n\n" +
+    "Send up to 50 photos with captions.\n\n" +
+    "📌 Each photo will be added separately.\n" +
+    "When finished, send /done.\n" +
+    "To cancel, send /cancel."
+  );
+}
+
+async function receivePhoto(env, message) {
+  const batch = await env.DB.prepare(`
+    SELECT status FROM bot_batches WHERE owner_id = ?
+  `).bind(OWNER_ID).first();
+
+  if (!batch || batch.status !== "collecting") return;
+
+  if (!message.caption) {
+    await sendMessage(
+      env,
+      message.chat.id,
+      "⚠️ Photo ke saath caption bhi bhejo."
+    );
+    return;
+  }
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM bot_posts WHERE owner_id = ?
+  `).bind(OWNER_ID).first();
+
+  if (count.total >= MAX_POSTS) {
+    await sendMessage(
+      env,
+      message.chat.id,
+      "❌ Maximum 50 posts reached.\nSend /done."
+    );
+    return;
+  }
+
+  const photo = message.photo[message.photo.length - 1].file_id;
+
+  await env.DB.prepare(`
+    INSERT INTO bot_posts (owner_id, photo, caption)
+    VALUES (?, ?, ?)
+  `).bind(OWNER_ID, photo, message.caption).run();
+
+  await sendMessage(
+    env,
+    message.chat.id,
+    `✅ Post ${count.total + 1}/50 added.`
+  );
+}
+
+async function done(env, chatId) {
+  const batch = await env.DB.prepare(`
+    SELECT status FROM bot_batches WHERE owner_id = ?
+  `).bind(OWNER_ID).first();
+
+  if (!batch || batch.status !== "collecting") {
+    await sendMessage(
+      env,
+      chatId,
+      "❌ No active batch found.\nFirst send /post."
+    );
+    return;
+  }
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM bot_posts WHERE owner_id = ?
+  `).bind(OWNER_ID).first();
+
+  if (!count.total) {
+    await sendMessage(
+      env,
+      chatId,
+      "❌ No posts found.\nFirst send /post."
+    );
+    return;
+  }
+
+  await env.DB.prepare(`
+    UPDATE bot_batches SET status = 'ready'
+    WHERE owner_id = ?
+  `).bind(OWNER_ID).run();
+
+  await sendMessage(
+    env,
+    chatId,
+    `📦 Batch Ready!\n\nTotal Posts: ${count.total}\n\nPublish All dabao ya Cancel karo.`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            {
+              text: `🚀 Publish All (${count.total})`,
+              callback_data: "publish_all"
+            }
+          ],
+          [
+            {
+              text: "❌ Cancel Batch",
+              callback_data: "cancel_batch"
+            }
+          ]
         ]
-    ])
+      }
+    }
+  );
+}
 
+async function cancel(env, chatId) {
+  await env.DB.prepare(`
+    DELETE FROM bot_posts WHERE owner_id = ?
+  `).bind(OWNER_ID).run();
 
-# ================= POST COMMAND ==================
+  await env.DB.prepare(`
+    DELETE FROM bot_batches WHERE owner_id = ?
+  `).bind(OWNER_ID).run();
 
-async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
-        return
+  await sendMessage(
+    env,
+    chatId,
+    "❌ Batch cancelled successfully."
+  );
+}
 
-    user_batches[OWNER_ID] = []
+async function callback(env, query) {
+  if (query.from.id !== OWNER_ID) {
+    await telegram(env, "answerCallbackQuery", {
+      callback_query_id: query.id,
+      text: "Not allowed!",
+      show_alert: true
+    });
+    return;
+  }
 
-    await update.message.reply_text(
-        "✅ Batch Started!\n\n"
-        "Send up to 50 photos with captions.\n\n"
-        "📌 Each photo will be added separately.\n"
-        "When finished, send /done.\n"
-        "To cancel, send /cancel."
-    )
+  await telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id
+  });
 
+  const owner = OWNER_ID;
 
-# ================ RECEIVE PHOTOS =================
+  if (query.data === "cancel_batch") {
+    await cancel(env, owner);
 
-async def receive_photo(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    if update.effective_user.id != OWNER_ID:
-        return
+    await telegram(env, "editMessageText", {
+      chat_id: query.message.chat.id,
+      message_id: query.message.message_id,
+      text: "❌ Batch Cancelled Successfully."
+    });
 
-    if OWNER_ID not in user_batches:
-        return
+    return;
+  }
 
-    batch = user_batches[OWNER_ID]
+  if (query.data !== "publish_all") return;
 
-    if len(batch) >= MAX_POSTS:
-        await update.message.reply_text(
-            "❌ Maximum 50 posts reached.\nSend /done."
-        )
-        return
+  const batch = await env.DB.prepare(`
+    SELECT status FROM bot_batches WHERE owner_id = ?
+  `).bind(owner).first();
 
-    if not update.message.caption:
-        await update.message.reply_text(
-            "⚠️ Photo ke saath caption bhi bhejo."
-        )
-        return
+  if (!batch || batch.status !== "ready") {
+    await telegram(env, "editMessageText", {
+      chat_id: query.message.chat.id,
+      message_id: query.message.message_id,
+      text: "❌ Batch is empty or already processed."
+    });
+    return;
+  }
 
-    batch.append({
-        "photo": update.message.photo[-1].file_id,
-        "caption": update.message.caption,
-    })
+  await env.DB.prepare(`
+    UPDATE bot_batches SET status = 'publishing'
+    WHERE owner_id = ?
+  `).bind(owner).run();
 
-    await update.message.reply_text(
-        f"✅ Post {len(batch)}/50 added."
-    )
+  const posts = await env.DB.prepare(`
+    SELECT photo, caption FROM bot_posts
+    WHERE owner_id = ? ORDER BY id
+  `).bind(owner).all();
 
+  await telegram(env, "editMessageText", {
+    chat_id: query.message.chat.id,
+    message_id: query.message.message_id,
+    text: `⏳ Publishing ${posts.results.length} posts...\nPlease wait.`
+  });
 
-# ================= DONE COMMAND ==================
+  let success = 0;
+  let failed = 0;
 
-async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
-        return
+  for (const item of posts.results) {
+    try {
+      const title = extractMovieName(item.caption);
 
-    batch = user_batches.get(OWNER_ID)
+      const payload = {
+        photo: item.photo,
+        caption: item.caption,
+        reply_markup: movieButtons(title)
+      };
 
-    if not batch:
-        await update.message.reply_text(
-            "❌ No posts found.\nFirst send /post."
-        )
-        return
+      await telegram(env, "sendPhoto", {
+        chat_id: GROUP_ID,
+        ...payload
+      });
 
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                f"🚀 Publish All ({len(batch)})",
-                callback_data="publish_all"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "❌ Cancel Batch",
-                callback_data="cancel_batch"
-            )
-        ]
-    ])
+      await telegram(env, "sendPhoto", {
+        chat_id: CHANNEL_ID,
+        ...payload
+      });
 
-    await update.message.reply_text(
-        "📦 Batch Ready!\n\n"
-        f"Total Posts: {len(batch)}\n\n"
-        "Publish All dabao ya Cancel karo.",
-        reply_markup=keyboard
-    )
+      success++;
+    } catch (error) {
+      failed++;
+      console.error("Publishing failed:", error.message);
+    }
+  }
 
+  await env.DB.prepare(`
+    DELETE FROM bot_posts WHERE owner_id = ?
+  `).bind(owner).run();
 
-# ================ PUBLISH / CANCEL ===============
+  await env.DB.prepare(`
+    DELETE FROM bot_batches WHERE owner_id = ?
+  `).bind(owner).run();
 
-async def batch_buttons(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    query = update.callback_query
+  await sendMessage(
+    env,
+    owner,
+    "✅ Batch completed!\n\n" +
+    `Successful posts: ${success}\n\n` +
+    `Failed posts: ${failed}`
+  );
+}
 
-    if query.from_user.id != OWNER_ID:
-        await query.answer("Not allowed!", show_alert=True)
-        return
+async function handleUpdate(env, update) {
+  if (update.callback_query) {
+    await callback(env, update.callback_query);
+    return;
+  }
 
-    await query.answer()
+  const message = update.message;
 
-    if query.data == "cancel_batch":
-        user_batches.pop(OWNER_ID, None)
+  if (!message || !message.from) return;
 
-        await query.edit_message_text(
-            "❌ Batch Cancelled Successfully."
-        )
-        return
+  const userId = message.from.id;
+  const chatId = message.chat.id;
 
-    if query.data == "publish_all":
+  if (userId !== OWNER_ID) return;
 
-        batch = user_batches.get(OWNER_ID, [])
+  if (message.text) {
+    const command = message.text.trim().split(/\s+/)[0]
+      .split("@")[0];
 
-        if not batch:
-            await query.edit_message_text(
-                "❌ Batch is empty."
-            )
-            return
+    switch (command) {
+      case "/start":
+        await start(env, chatId);
+        return;
 
-        user_batches.pop(OWNER_ID, None)
+      case "/post":
+        await post(env, chatId);
+        return;
 
-        await query.edit_message_text(
-            f"⏳ Publishing {len(batch)} posts...\nPlease wait."
-        )
+      case "/done":
+        await done(env, chatId);
+        return;
 
-        success = 0
-        failed = 0
+      case "/cancel":
+        await cancel(env, chatId);
+        return;
+    }
+  }
 
-        for item in batch:
+  if (message.photo) {
+    await receivePhoto(env, message);
+  }
+}
 
-            title = extract_movie_name(item["caption"])
-            markup = movie_buttons(title)
+export default {
+  async fetch(request, env) {
+    if (request.method !== "POST") {
+      return new Response("Filme Duniya Bot is running!", {
+        status: 200
+      });
+    }
 
-            try:
-                await context.bot.send_photo(
-                    chat_id=GROUP_ID,
-                    photo=item["photo"],
-                    caption=item["caption"],
-                    reply_markup=markup
-                )
+    if (!env.BOT_TOKEN || !env.DB) {
+      return new Response("Missing BOT_TOKEN or DB binding", {
+        status: 500
+      });
+    }
 
-                await context.bot.send_photo(
-                    chat_id=CHANNEL_ID,
-                    photo=item["photo"],
-                    caption=item["caption"],
-                    reply_markup=markup
-                )
+    try {
+      await initializeDB(env.DB);
 
-                success += 1
+      const update = await request.json();
 
-            except Exception:
-                failed += 1
-                logger.exception("Failed to publish a post")
+      if (update.update_id !== undefined) {
+        const result = await env.DB.prepare(`
+          INSERT OR IGNORE INTO processed_updates (update_id)
+          VALUES (?)
+        `).bind(update.update_id).run();
 
-        await context.bot.send_message(
-            chat_id=OWNER_ID,
-            text=(
-                "✅ Batch completed!\n\n"
-                f"Successful posts: {success}\n\n"
-                f"Failed posts: {failed}"
-            )
-        )
+        if (result.meta.changes === 0) {
+          return new Response("Duplicate update", { status: 200 });
+        }
+      }
 
+      await handleUpdate(env, update);
 
-# ================= CANCEL COMMAND ================
+      return new Response("OK", { status: 200 });
 
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
-        return
+    } catch (error) {
+      console.error("Worker error:", error);
 
-    user_batches.pop(OWNER_ID, None)
-
-    await update.message.reply_text(
-        "❌ Batch cancelled successfully."
-    )
-
-
-# ================ TELEGRAM MENU ==================
-
-async def post_init(application: Application):
-    await application.bot.set_my_commands([
-        ("start", "Welcome to Bot"),
-        ("post", "Start up to 50 movie posts"),
-        ("done", "Complete and publish batch"),
-        ("cancel", "Cancel current batch"),
-    ])
-
-
-# ================= MAIN BOT ======================
-
-def main():
-
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .build()
-    )
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("post", post))
-    app.add_handler(CommandHandler("done", done))
-    app.add_handler(CommandHandler("cancel", cancel))
-
-    app.add_handler(
-        MessageHandler(filters.PHOTO, receive_photo)
-    )
-
-    app.add_handler(
-        CallbackQueryHandler(batch_buttons)
-    )
-
-    print("✅ Filme Duniya Bot is running...")
-
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
-
-
-
+      return new Response("Internal error", { status: 500 });
+    }
+  }
+};
+      
