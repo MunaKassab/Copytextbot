@@ -1,5 +1,5 @@
 
-const OWNER_ID = 5054224811;
+const OWNER_ID = "5054224811";
 const CHANNEL_ID = "-1005765336378";
 const GROUP_ID = "-1002025273561";
 
@@ -18,8 +18,8 @@ async function telegram(env, method, data) {
 
   const result = await response.json();
 
-  if (!result.ok) {
-    throw new Error(result.description || "Telegram API error");
+  if (!response.ok || !result.ok) {
+    throw new Error(result.description || `Telegram API error: ${method}`);
   }
 
   return result.result;
@@ -69,15 +69,19 @@ async function reply(env, chatId, text, extra = {}) {
 }
 
 async function startBot(env, message) {
-  await telegram(env, "setMyCommands", {
-    commands: [
-      { command: "start", description: "Welcome" },
-      { command: "post", description: "Start movie batch" },
-      { command: "done", description: "Finish batch" },
-      { command: "cancel", description: "Cancel batch" },
-      { command: "myid", description: "Show my ID" }
-    ]
-  });
+  try {
+    await telegram(env, "setMyCommands", {
+      commands: [
+        { command: "start", description: "Welcome" },
+        { command: "post", description: "Start movie batch" },
+        { command: "done", description: "Finish batch" },
+        { command: "cancel", description: "Cancel batch" },
+        { command: "myid", description: "Show my ID" }
+      ]
+    });
+  } catch (error) {
+    console.log("Command menu error:", error.message);
+  }
 
   await reply(
     env,
@@ -105,10 +109,12 @@ async function startBatch(env, message) {
     VALUES (?, ?, 'collecting')
   `).bind(userId, chatId).run();
 
+  console.log("Batch created:", result.meta?.last_row_id);
+
   await reply(
     env,
     chatId,
-    `✅ Batch started!\n\nSend thumbnail + full movie caption together.\nMaximum 50 posts.\n\nAfter finishing, send /done.`
+    "✅ Batch started!\n\nSend thumbnail + full movie caption together.\nMaximum 50 posts.\n\nAfter finishing, send /done."
   );
 }
 
@@ -131,7 +137,8 @@ async function receivePhoto(env, message) {
   }
 
   const count = await env.DB.prepare(`
-    SELECT COUNT(*) AS total FROM bot_posts WHERE batch_id = ?
+    SELECT COUNT(*) AS total
+    FROM bot_posts WHERE batch_id = ?
   `).bind(batch.id).first();
 
   if (count.total >= 50) {
@@ -165,14 +172,15 @@ async function finishBatch(env, message) {
   `).bind(userId).first();
 
   if (!batch) {
-    return reply(env, chatId, "❌ No active batch found.");
+    return reply(env, chatId, "❌ No active batch found. First send /post.");
   }
 
   const count = await env.DB.prepare(`
-    SELECT COUNT(*) AS total FROM bot_posts WHERE batch_id = ?
+    SELECT COUNT(*) AS total
+    FROM bot_posts WHERE batch_id = ?
   `).bind(batch.id).first();
 
-  if (count.total === 0) {
+  if (!count.total) {
     return reply(env, chatId, "❌ Your batch is empty.");
   }
 
@@ -198,15 +206,19 @@ async function cancelBatch(env, message) {
   const chatId = String(message.chat.id);
 
   const batch = await env.DB.prepare(`
-    UPDATE bot_batches
-    SET status = 'cancelled'
-    WHERE id = (
-      SELECT id FROM bot_batches
-      WHERE user_id = ? AND status = 'collecting'
-      ORDER BY id DESC LIMIT 1
-    )
-    AND status = 'collecting'
-  `).bind(userId).run();
+    SELECT id FROM bot_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return reply(env, chatId, "❌ No active batch to cancel.");
+  }
+
+  await env.DB.prepare(`
+    UPDATE bot_batches SET status = 'cancelled'
+    WHERE id = ?
+  `).bind(batch.id).run();
 
   await reply(env, chatId, "❌ Batch cancelled.");
 }
@@ -215,6 +227,10 @@ async function publishBatch(env, batchId) {
   const batch = await env.DB.prepare(`
     SELECT chat_id FROM bot_batches WHERE id = ?
   `).bind(batchId).first();
+
+  if (!batch) {
+    throw new Error("Batch not found");
+  }
 
   const posts = await env.DB.prepare(`
     SELECT file_id, caption, movie_name
@@ -241,7 +257,7 @@ async function publishBatch(env, batchId) {
       ]
     };
 
-    const data = {
+    const photoData = {
       photo: post.file_id,
       caption: post.caption,
       reply_markup: keyboard
@@ -253,7 +269,7 @@ async function publishBatch(env, batchId) {
     try {
       await telegram(env, "sendPhoto", {
         chat_id: GROUP_ID,
-        ...data
+        ...photoData
       });
       groupOK = true;
     } catch (error) {
@@ -263,7 +279,7 @@ async function publishBatch(env, batchId) {
     try {
       await telegram(env, "sendPhoto", {
         chat_id: CHANNEL_ID,
-        ...data
+        ...photoData
       });
       channelOK = true;
     } catch (error) {
@@ -277,11 +293,11 @@ async function publishBatch(env, batchId) {
     }
   }
 
-  const finalStatus = failed === 0 ? "completed" : "partial";
+  const status = failed === 0 ? "completed" : "partial";
 
   await env.DB.prepare(`
     UPDATE bot_batches SET status = ? WHERE id = ?
-  `).bind(finalStatus, batchId).run();
+  `).bind(status, batchId).run();
 
   await reply(
     env,
@@ -292,53 +308,58 @@ async function publishBatch(env, batchId) {
 
 async function handleCallback(env, ctx, query) {
   const userId = String(query.from.id);
-  const data = query.data || "";
 
   await telegram(env, "answerCallbackQuery", {
     callback_query_id: query.id
   });
 
-  const [action, idText] = data.split(":");
+  const [action, idText] = (query.data || "").split(":");
   const batchId = Number(idText);
 
   if (!Number.isInteger(batchId)) return;
 
   const batch = await env.DB.prepare(`
-    SELECT user_id FROM bot_batches WHERE id = ?
+    SELECT user_id, chat_id, status
+    FROM bot_batches WHERE id = ?
   `).bind(batchId).first();
 
   if (!batch || batch.user_id !== userId) return;
 
   if (action === "cancel") {
+    if (batch.status !== "collecting") {
+      return reply(env, batch.chat_id, "⚠️ This batch is already processed.");
+    }
+
     await env.DB.prepare(`
       UPDATE bot_batches SET status = 'cancelled'
-      WHERE id = ? AND status = 'collecting'
+      WHERE id = ?
     `).bind(batchId).run();
 
-    return reply(env, query.message.chat.id, "❌ Batch cancelled.");
+    return reply(env, batch.chat_id, "❌ Batch cancelled.");
   }
 
   if (action === "publish") {
-    const result = await env.DB.prepare(`
-      UPDATE bot_batches SET status = 'publishing'
-      WHERE id = ? AND status = 'collecting'
-    `).bind(batchId).run();
-
-    if (!result.meta || result.meta.changes === 0) {
-      return reply(env, query.message.chat.id, "⚠️ This batch has already been processed.");
+    if (batch.status !== "collecting") {
+      return reply(env, batch.chat_id, "⚠️ This batch is already processed.");
     }
 
-    await reply(env, query.message.chat.id, "🚀 Publishing started! Please wait...");
+    await env.DB.prepare(`
+      UPDATE bot_batches SET status = 'publishing'
+      WHERE id = ?
+    `).bind(batchId).run();
+
+    await reply(env, batch.chat_id, "🚀 Publishing started! Please wait...");
 
     ctx.waitUntil(
       publishBatch(env, batchId).catch(async error => {
         console.log("Publish error:", error.message);
 
         await env.DB.prepare(`
-          UPDATE bot_batches SET status = 'failed' WHERE id = ?
+          UPDATE bot_batches SET status = 'failed'
+          WHERE id = ?
         `).bind(batchId).run();
 
-        await reply(env, batch.chat_id, "❌ Publishing failed. Check Cloudflare logs.");
+        await reply(env, batch.chat_id, "❌ Publishing failed. Check Cloudflare Logs.");
       })
     );
   }
@@ -352,10 +373,12 @@ export default {
 
     try {
       if (!env.BOT_TOKEN) {
+        console.log("ERROR: BOT_TOKEN is missing");
         return new Response("BOT_TOKEN missing", { status: 500 });
       }
 
       if (!env.DB) {
+        console.log("ERROR: DB binding is missing");
         return new Response("DB binding missing", { status: 500 });
       }
 
@@ -363,8 +386,20 @@ export default {
 
       const update = await request.json();
 
+      // DEBUG LOG: Keep this INSIDE fetch, after reading update.
+      console.log("BOT DEBUG:", {
+        updateKeys: Object.keys(update),
+        text: update.message?.text,
+        userId: update.message?.from?.id,
+        ownerId: OWNER_ID,
+        databaseConnected: !!env.DB,
+        hasPhoto: !!update.message?.photo,
+        hasCallback: !!update.callback_query
+      });
+
       if (update.callback_query) {
-        if (update.callback_query.from.id !== OWNER_ID) {
+        if (String(update.callback_query.from.id) !== OWNER_ID) {
+          console.log("Callback ignored: owner ID mismatch");
           return new Response("OK");
         }
 
@@ -375,41 +410,40 @@ export default {
       const message = update.message;
 
       if (!message || !message.from) {
+        console.log("No message in update");
         return new Response("OK");
       }
 
-      if (message.from.id !== OWNER_ID) {
+      if (String(message.from.id) !== OWNER_ID) {
+        console.log("Message ignored: owner ID mismatch", message.from.id);
         return new Response("OK");
       }
 
-      const text = message.text || "";
+      const text = (message.text || "").trim();
+      const command = text.split(/\s+/)[0].split("@")[0].toLowerCase();
 
-      if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
+      console.log("COMMAND RECEIVED:", command || "(no text)");
+
+      if (command === "/start") {
         await startBot(env, message);
-      } else if (/^\/post(?:@\w+)?(?:\s|$)/i.test(text)) {
+      } else if (command === "/post") {
         await startBatch(env, message);
-      } else if (/^\/done(?:@\w+)?(?:\s|$)/i.test(text)) {
+      } else if (command === "/done") {
         await finishBatch(env, message);
-      } else if (/^\/cancel(?:@\w+)?(?:\s|$)/i.test(text)) {
+      } else if (command === "/cancel") {
         await cancelBatch(env, message);
-      } else if (/^\/myid(?:@\w+)?(?:\s|$)/i.test(text)) {
+      } else if (command === "/myid") {
         await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
       } else if (message.photo) {
         await receivePhoto(env, message);
+      } else if (text.startsWith("/")) {
+        await reply(env, message.chat.id, "❓ Unknown command. Use /start to see commands.");
       }
 
       return new Response("OK");
     } catch (error) {
-      console.log("Webhook error:", error.message);
+      console.log("WEBHOOK ERROR:", error.stack || error.message);
       return new Response("Internal error", { status: 500 });
     }
   }
 };
-
-console.log("BOT DEBUG:", {
-  updateKeys: Object.keys(update),
-  text: update.message?.text,
-  userId: update.message?.from?.id,
-  ownerId: OWNER_ID,
-  databaseConnected: !!env.DB
-});
