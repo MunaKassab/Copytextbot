@@ -18,7 +18,7 @@ from telegram.ext import (
 
 # ================= CONFIGURATION =================
 
-TOKEN = "9198403960:AAECA5TvGJL2F2UTJ5lkoaN8UOKkROzs2gU"
+TOKEN = ""
 
 OWNER_ID = 5054224811
 CHANNEL_ID = -1005765336378
