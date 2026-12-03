@@ -405,3 +405,11 @@ export default {
     }
   }
 };
+
+console.log("BOT DEBUG:", {
+  updateKeys: Object.keys(update),
+  text: update.message?.text,
+  userId: update.message?.from?.id,
+  ownerId: OWNER_ID,
+  databaseConnected: !!env.DB
+});
