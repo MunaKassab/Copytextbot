@@ -1,23 +1,407 @@
+
+const OWNER_ID = 5054224811;
+const CHANNEL_ID = "-1005765336378";
+const GROUP_ID = "-1002025273561";
+
+const GROUP_LINK = "https://t.me/Filmeduniya_Bot";
+const BOT_LINK = "https://t.me/Filme_01_Adda_Bot";
+
+async function telegram(env, method, data) {
+  const response = await fetch(
+    `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    }
+  );
+
+  const result = await response.json();
+
+  if (!result.ok) {
+    throw new Error(result.description || "Telegram API error");
+  }
+
+  return result.result;
+}
+
+async function initDB(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS bot_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'collecting',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS bot_posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL,
+      file_id TEXT NOT NULL,
+      caption TEXT NOT NULL,
+      movie_name TEXT NOT NULL
+    )
+  `).run();
+}
+
+function extractMovieName(caption) {
+  const firstLine = (caption.split(/\r?\n/)[0] || "").trim();
+
+  let name = firstLine.split("#")[0].trim();
+
+  name = name
+    .replace(/[✅✔️☑️].*$/u, "")
+    .replace(/\s+(HDTC|HDRip|WEB-DL|WEBRip|CAMRip|BluRay|DVDRip).*$/i, "")
+    .trim();
+
+  return name.substring(0, 256) || "Movie";
+}
+
+async function reply(env, chatId, text, extra = {}) {
+  return telegram(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    ...extra
+  });
+}
+
+async function startBot(env, message) {
+  await telegram(env, "setMyCommands", {
+    commands: [
+      { command: "start", description: "Welcome" },
+      { command: "post", description: "Start movie batch" },
+      { command: "done", description: "Finish batch" },
+      { command: "cancel", description: "Cancel batch" },
+      { command: "myid", description: "Show my ID" }
+    ]
+  });
+
+  await reply(
+    env,
+    message.chat.id,
+    "Welcome to Filme Duniya Bot! 🎬\n\n/post - Start posting\n/done - Finish batch\n/cancel - Cancel batch\n/myid - Show your ID"
+  );
+}
+
+async function startBatch(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const existing = await env.DB.prepare(`
+    SELECT id FROM bot_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (existing) {
+    return reply(env, chatId, "⚠️ Your batch is already active. Send photos or use /done.");
+  }
+
+  const result = await env.DB.prepare(`
+    INSERT INTO bot_batches (user_id, chat_id, status)
+    VALUES (?, ?, 'collecting')
+  `).bind(userId, chatId).run();
+
+  await reply(
+    env,
+    chatId,
+    `✅ Batch started!\n\nSend thumbnail + full movie caption together.\nMaximum 50 posts.\n\nAfter finishing, send /done.`
+  );
+}
+
+async function receivePhoto(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  if (!message.caption) {
+    return reply(env, chatId, "❌ Please send the thumbnail with its movie caption.");
+  }
+
+  const batch = await env.DB.prepare(`
+    SELECT id FROM bot_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return reply(env, chatId, "⚠️ First send /post to start a batch.");
+  }
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total FROM bot_posts WHERE batch_id = ?
+  `).bind(batch.id).first();
+
+  if (count.total >= 50) {
+    return reply(env, chatId, "⚠️ Maximum 50 posts reached. Send /done.");
+  }
+
+  const photos = message.photo;
+  const fileId = photos[photos.length - 1].file_id;
+  const movieName = extractMovieName(message.caption);
+
+  await env.DB.prepare(`
+    INSERT INTO bot_posts (batch_id, file_id, caption, movie_name)
+    VALUES (?, ?, ?, ?)
+  `).bind(batch.id, fileId, message.caption, movieName).run();
+
+  await reply(
+    env,
+    chatId,
+    `✅ Post ${count.total + 1}/50 added.\n🎬 ${movieName}`
+  );
+}
+
+async function finishBatch(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const batch = await env.DB.prepare(`
+    SELECT id FROM bot_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return reply(env, chatId, "❌ No active batch found.");
+  }
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total FROM bot_posts WHERE batch_id = ?
+  `).bind(batch.id).first();
+
+  if (count.total === 0) {
+    return reply(env, chatId, "❌ Your batch is empty.");
+  }
+
+  await reply(
+    env,
+    chatId,
+    `📦 Batch ready!\n\nTotal posts: ${count.total}\n\nDo you want to publish all posts?`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "✅ PUBLISH ALL", callback_data: `publish:${batch.id}` },
+            { text: "❌ CANCEL", callback_data: `cancel:${batch.id}` }
+          ]
+        ]
+      }
+    }
+  );
+}
+
+async function cancelBatch(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const batch = await env.DB.prepare(`
+    UPDATE bot_batches
+    SET status = 'cancelled'
+    WHERE id = (
+      SELECT id FROM bot_batches
+      WHERE user_id = ? AND status = 'collecting'
+      ORDER BY id DESC LIMIT 1
+    )
+    AND status = 'collecting'
+  `).bind(userId).run();
+
+  await reply(env, chatId, "❌ Batch cancelled.");
+}
+
+async function publishBatch(env, batchId) {
+  const batch = await env.DB.prepare(`
+    SELECT chat_id FROM bot_batches WHERE id = ?
+  `).bind(batchId).first();
+
+  const posts = await env.DB.prepare(`
+    SELECT file_id, caption, movie_name
+    FROM bot_posts WHERE batch_id = ?
+    ORDER BY id ASC
+  `).bind(batchId).all();
+
+  let successful = 0;
+  let failed = 0;
+
+  for (const post of posts.results) {
+    const keyboard = {
+      inline_keyboard: [
+        [
+          {
+            text: "📋 Copy Movie Name",
+            copy_text: { text: post.movie_name.substring(0, 256) }
+          }
+        ],
+        [
+          { text: "👥 Open Group", url: GROUP_LINK },
+          { text: "🚀 Search Now", url: BOT_LINK }
+        ]
+      ]
+    };
+
+    const data = {
+      photo: post.file_id,
+      caption: post.caption,
+      reply_markup: keyboard
+    };
+
+    let groupOK = false;
+    let channelOK = false;
+
+    try {
+      await telegram(env, "sendPhoto", {
+        chat_id: GROUP_ID,
+        ...data
+      });
+      groupOK = true;
+    } catch (error) {
+      console.log("Group publish error:", error.message);
+    }
+
+    try {
+      await telegram(env, "sendPhoto", {
+        chat_id: CHANNEL_ID,
+        ...data
+      });
+      channelOK = true;
+    } catch (error) {
+      console.log("Channel publish error:", error.message);
+    }
+
+    if (groupOK && channelOK) {
+      successful++;
+    } else {
+      failed++;
+    }
+  }
+
+  const finalStatus = failed === 0 ? "completed" : "partial";
+
+  await env.DB.prepare(`
+    UPDATE bot_batches SET status = ? WHERE id = ?
+  `).bind(finalStatus, batchId).run();
+
+  await reply(
+    env,
+    batch.chat_id,
+    `✅ Batch completed!\n\nSuccessful posts: ${successful}\nFailed posts: ${failed}`
+  );
+}
+
+async function handleCallback(env, ctx, query) {
+  const userId = String(query.from.id);
+  const data = query.data || "";
+
+  await telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id
+  });
+
+  const [action, idText] = data.split(":");
+  const batchId = Number(idText);
+
+  if (!Number.isInteger(batchId)) return;
+
+  const batch = await env.DB.prepare(`
+    SELECT user_id FROM bot_batches WHERE id = ?
+  `).bind(batchId).first();
+
+  if (!batch || batch.user_id !== userId) return;
+
+  if (action === "cancel") {
+    await env.DB.prepare(`
+      UPDATE bot_batches SET status = 'cancelled'
+      WHERE id = ? AND status = 'collecting'
+    `).bind(batchId).run();
+
+    return reply(env, query.message.chat.id, "❌ Batch cancelled.");
+  }
+
+  if (action === "publish") {
+    const result = await env.DB.prepare(`
+      UPDATE bot_batches SET status = 'publishing'
+      WHERE id = ? AND status = 'collecting'
+    `).bind(batchId).run();
+
+    if (!result.meta || result.meta.changes === 0) {
+      return reply(env, query.message.chat.id, "⚠️ This batch has already been processed.");
+    }
+
+    await reply(env, query.message.chat.id, "🚀 Publishing started! Please wait...");
+
+    ctx.waitUntil(
+      publishBatch(env, batchId).catch(async error => {
+        console.log("Publish error:", error.message);
+
+        await env.DB.prepare(`
+          UPDATE bot_batches SET status = 'failed' WHERE id = ?
+        `).bind(batchId).run();
+
+        await reply(env, batch.chat_id, "❌ Publishing failed. Check Cloudflare logs.");
+      })
+    );
+  }
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method !== "POST") {
       return new Response("Copytextbot is running!");
     }
 
-    const update = await request.json();
-    const message = update.message;
+    try {
+      if (!env.BOT_TOKEN) {
+        return new Response("BOT_TOKEN missing", { status: 500 });
+      }
 
-    if (message?.text === "/start") {
-      await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: message.chat.id,
-          text: "Welcome to Filme Duniya Bot! 🎬"
-        })
-      });
+      if (!env.DB) {
+        return new Response("DB binding missing", { status: 500 });
+      }
+
+      await initDB(env);
+
+      const update = await request.json();
+
+      if (update.callback_query) {
+        if (update.callback_query.from.id !== OWNER_ID) {
+          return new Response("OK");
+        }
+
+        await handleCallback(env, ctx, update.callback_query);
+        return new Response("OK");
+      }
+
+      const message = update.message;
+
+      if (!message || !message.from) {
+        return new Response("OK");
+      }
+
+      if (message.from.id !== OWNER_ID) {
+        return new Response("OK");
+      }
+
+      const text = message.text || "";
+
+      if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
+        await startBot(env, message);
+      } else if (/^\/post(?:@\w+)?(?:\s|$)/i.test(text)) {
+        await startBatch(env, message);
+      } else if (/^\/done(?:@\w+)?(?:\s|$)/i.test(text)) {
+        await finishBatch(env, message);
+      } else if (/^\/cancel(?:@\w+)?(?:\s|$)/i.test(text)) {
+        await cancelBatch(env, message);
+      } else if (/^\/myid(?:@\w+)?(?:\s|$)/i.test(text)) {
+        await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
+      } else if (message.photo) {
+        await receivePhoto(env, message);
+      }
+
+      return new Response("OK");
+    } catch (error) {
+      console.log("Webhook error:", error.message);
+      return new Response("Internal error", { status: 500 });
     }
-
-    return new Response("OK");
   }
 };
