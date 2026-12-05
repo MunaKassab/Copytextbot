@@ -1,7 +1,8 @@
 name = "copytextbot"
 main = "index.js"
 compatibility_date = "2026-12-03"
+
 [[d1_databases]]
 binding = "DB"
-database_name = "filmduniya-stats"
-database_id = "ac44a126-9cc9-4fc3-acea-318ecab7be56"
+database_name = "Capytextbot"
+database_id = "383cf1b1-e900-4cb1-94d9-1fd2462899fe"
