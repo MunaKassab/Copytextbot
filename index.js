@@ -54,6 +54,26 @@ async function initDB(env) {
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
   `).run();
+
+  // Rename batch tables
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS rename_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'collecting',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS rename_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL,
+      original_name TEXT NOT NULL,
+      renamed_name TEXT NOT NULL
+    )
+  `).run();
 }
 
 function extractMovieName(caption) {
@@ -89,7 +109,7 @@ async function startBot(env, message) {
         { command: "addbutton", description: "Add custom button" },
         { command: "buttons", description: "Show custom buttons" },
         { command: "removebutton", description: "Remove custom button" },
-        { command: "rename", description: "Rename filename" }
+        { command: "rename", description: "Rename filename batch" }
       ]
     });
   } catch (error) {
@@ -107,7 +127,8 @@ async function startBot(env, message) {
     "/addbutton Name | Link - Add button\n" +
     "/buttons - Show buttons\n" +
     "/removebutton ID - Remove button\n" +
-    "/rename filename.mkv - Rename filename"
+    "/rename - Start rename batch\n" +
+    "/rename done - Finish rename batch"
   );
 }
 
@@ -193,23 +214,175 @@ async function getCustomButtonRows(env) {
   ]);
 }
 
+// RENAME BATCH FEATURE
+
 async function renameFilename(env, message, args) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  // Start rename batch
   if (!args) {
+    const active = await env.DB.prepare(`
+      SELECT id FROM rename_batches
+      WHERE user_id = ? AND status = 'collecting'
+      ORDER BY id DESC LIMIT 1
+    `).bind(userId).first();
+
+    if (active) {
+      return reply(
+        env,
+        chatId,
+        "⚠️ Rename batch already active.\nSend files or use /rename done."
+      );
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO rename_batches (user_id, chat_id, status)
+      VALUES (?, ?, 'collecting')
+    `).bind(userId, chatId).run();
+
     return reply(
       env,
-      message.chat.id,
-      "❌ Use:\n/rename Movie_Name_2026.mkv"
+      chatId,
+      "✅ RENAME BATCH STARTED!\n\n" +
+      "Ab maximum 50 video/document files bhejo.\n\n" +
+      "Har file ka filename collect hoga.\n" +
+      "Finish karne ke liye: /rename done"
     );
   }
 
+  // Finish rename batch
+  if (args.toLowerCase() === "done") {
+    const batch = await env.DB.prepare(`
+      SELECT id FROM rename_batches
+      WHERE user_id = ? AND status = 'collecting'
+      ORDER BY id DESC LIMIT 1
+    `).bind(userId).first();
+
+    if (!batch) {
+      return reply(
+        env,
+        chatId,
+        "❌ No active rename batch.\nFirst send /rename."
+      );
+    }
+
+    const files = await env.DB.prepare(`
+      SELECT renamed_name
+      FROM rename_files
+      WHERE batch_id = ?
+      ORDER BY id ASC
+    `).bind(batch.id).all();
+
+    if (!files.results.length) {
+      return reply(env, chatId, "❌ No files received in this batch.");
+    }
+
+    await env.DB.prepare(`
+      UPDATE rename_batches
+      SET status = 'completed'
+      WHERE id = ?
+    `).bind(batch.id).run();
+
+    const lines = files.results.map((file, index) =>
+      `${index + 1}. ${file.renamed_name}`
+    );
+
+    let output =
+      `✅ RENAME COMPLETED!\n\nTotal Files: ${lines.length}\n\n`;
+
+    for (const line of lines) {
+      if ((output + line + "\n").length > 3500) {
+        await reply(env, chatId, output);
+        output = "";
+      }
+
+      output += line + "\n";
+    }
+
+    if (output) {
+      await reply(env, chatId, output);
+    }
+
+    return;
+  }
+
+  // Keep old single filename behavior
   const renamed = args.replace(/_/g, " ");
 
   await reply(
     env,
-    message.chat.id,
+    chatId,
     `✅ Renamed filename:\n\n${renamed}`
   );
 }
+
+async function collectRenameFile(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const batch = await env.DB.prepare(`
+    SELECT id FROM rename_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return false;
+  }
+
+  const file = message.document || message.video;
+
+  if (!file) {
+    return false;
+  }
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM rename_files
+    WHERE batch_id = ?
+  `).bind(batch.id).first();
+
+  if (count.total >= 50) {
+    await reply(
+      env,
+      chatId,
+      "⚠️ Maximum 50 files reached.\nAb /rename done bhejo."
+    );
+
+    return true;
+  }
+
+  const originalName =
+    file.file_name ||
+    message.caption ||
+    "Unknown";
+
+  const renamedName = originalName.replace(/_/g, " ");
+
+  await env.DB.prepare(`
+    INSERT INTO rename_files (
+      batch_id,
+      original_name,
+      renamed_name
+    )
+    VALUES (?, ?, ?)
+  `).bind(
+    batch.id,
+    originalName,
+    renamedName
+  ).run();
+
+  await reply(
+    env,
+    chatId,
+    `✅ File ${count.total + 1}/50 added.\n\n${renamedName}`
+  );
+
+  return true;
+}
+
+// ORIGINAL DOCUMENT HANDLER - UNCHANGED
 
 async function renameDocument(env, message) {
   const document = message.document;
@@ -317,7 +490,7 @@ async function finishBatch(env, message) {
     SELECT id FROM bot_batches
     WHERE user_id = ? AND status = 'collecting'
     ORDER BY id DESC LIMIT 1
-  `).bind(userId).first();
+  `).bind(userId, chatId).first();
 
   if (!batch) {
     return reply(env, chatId, "❌ No active batch found. First send /post.");
@@ -357,7 +530,7 @@ async function cancelBatch(env, message) {
     SELECT id FROM bot_batches
     WHERE user_id = ? AND status = 'collecting'
     ORDER BY id DESC LIMIT 1
-  `).bind(userId).first();
+  `).bind(userId, chatId).first();
 
   if (!batch) {
     return reply(env, chatId, "❌ No active batch to cancel.");
@@ -540,6 +713,7 @@ export default {
         databaseConnected: !!env.DB,
         hasPhoto: !!update.message?.photo,
         hasDocument: !!update.message?.document,
+        hasVideo: !!update.message?.video,
         hasCallback: !!update.callback_query
       });
 
@@ -587,8 +761,12 @@ export default {
         await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
       } else if (message.photo) {
         await receivePhoto(env, message);
-      } else if (message.document) {
-        await renameDocument(env, message);
+      } else if (message.document || message.video) {
+        const collected = await collectRenameFile(env, message);
+
+        if (!collected && message.document) {
+          await renameDocument(env, message);
+        }
       } else if (text.startsWith("/")) {
         await reply(env, message.chat.id, "❓ Unknown command. Use /start to see commands.");
       }
