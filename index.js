@@ -55,7 +55,6 @@ async function initDB(env) {
     )
   `).run();
 
-  // Rename batch tables
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS rename_batches (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,13 +102,14 @@ async function startBot(env, message) {
       commands: [
         { command: "start", description: "Welcome" },
         { command: "post", description: "Start movie batch" },
-        { command: "done", description: "Finish batch" },
-        { command: "cancel", description: "Cancel batch" },
+        { command: "done", description: "Finish movie batch" },
+        { command: "cancel", description: "Cancel movie batch" },
         { command: "myid", description: "Show my ID" },
         { command: "addbutton", description: "Add custom button" },
         { command: "buttons", description: "Show custom buttons" },
         { command: "removebutton", description: "Remove custom button" },
-        { command: "rename", description: "Rename filename batch" }
+        { command: "rename", description: "Start rename batch" },
+        { command: "renamedone", description: "Finish rename batch" }
       ]
     });
   } catch (error) {
@@ -121,14 +121,14 @@ async function startBot(env, message) {
     message.chat.id,
     "Welcome to Filme Duniya Bot! 🎬\n\n" +
     "/post - Start posting\n" +
-    "/done - Finish batch\n" +
-    "/cancel - Cancel batch\n" +
+    "/done - Finish movie batch\n" +
+    "/cancel - Cancel movie batch\n" +
     "/myid - Show your ID\n" +
     "/addbutton Name | Link - Add button\n" +
     "/buttons - Show buttons\n" +
     "/removebutton ID - Remove button\n" +
     "/rename - Start rename batch\n" +
-    "/rename done - Finish rename batch"
+    "/renamedone - Finish rename batch"
   );
 }
 
@@ -232,7 +232,7 @@ async function renameFilename(env, message, args) {
       return reply(
         env,
         chatId,
-        "⚠️ Rename batch already active.\nSend files or use /rename done."
+        "⚠️ Rename batch already active.\nSend files or use /renamedone."
       );
     }
 
@@ -246,65 +246,8 @@ async function renameFilename(env, message, args) {
       chatId,
       "✅ RENAME BATCH STARTED!\n\n" +
       "Ab maximum 50 video/document files bhejo.\n\n" +
-      "Har file ka filename collect hoga.\n" +
-      "Finish karne ke liye: /rename done"
+      "Finish karne ke liye: /renamedone"
     );
-  }
-
-  // Finish rename batch
-  if (args.toLowerCase() === "done") {
-    const batch = await env.DB.prepare(`
-      SELECT id FROM rename_batches
-      WHERE user_id = ? AND status = 'collecting'
-      ORDER BY id DESC LIMIT 1
-    `).bind(userId).first();
-
-    if (!batch) {
-      return reply(
-        env,
-        chatId,
-        "❌ No active rename batch.\nFirst send /rename."
-      );
-    }
-
-    const files = await env.DB.prepare(`
-      SELECT renamed_name
-      FROM rename_files
-      WHERE batch_id = ?
-      ORDER BY id ASC
-    `).bind(batch.id).all();
-
-    if (!files.results.length) {
-      return reply(env, chatId, "❌ No files received in this batch.");
-    }
-
-    await env.DB.prepare(`
-      UPDATE rename_batches
-      SET status = 'completed'
-      WHERE id = ?
-    `).bind(batch.id).run();
-
-    const lines = files.results.map((file, index) =>
-      `${index + 1}. ${file.renamed_name}`
-    );
-
-    let output =
-      `✅ RENAME COMPLETED!\n\nTotal Files: ${lines.length}\n\n`;
-
-    for (const line of lines) {
-      if ((output + line + "\n").length > 3500) {
-        await reply(env, chatId, output);
-        output = "";
-      }
-
-      output += line + "\n";
-    }
-
-    if (output) {
-      await reply(env, chatId, output);
-    }
-
-    return;
   }
 
   // Keep old single filename behavior
@@ -315,6 +258,62 @@ async function renameFilename(env, message, args) {
     chatId,
     `✅ Renamed filename:\n\n${renamed}`
   );
+}
+
+async function finishRenameBatch(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const batch = await env.DB.prepare(`
+    SELECT id FROM rename_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return reply(
+      env,
+      chatId,
+      "❌ No active rename batch.\nFirst send /rename."
+    );
+  }
+
+  const files = await env.DB.prepare(`
+    SELECT renamed_name
+    FROM rename_files
+    WHERE batch_id = ?
+    ORDER BY id ASC
+  `).bind(batch.id).all();
+
+  if (!files.results.length) {
+    return reply(env, chatId, "❌ No files received in this batch.");
+  }
+
+  await env.DB.prepare(`
+    UPDATE rename_batches
+    SET status = 'completed'
+    WHERE id = ?
+  `).bind(batch.id).run();
+
+  const lines = files.results.map((file, index) =>
+    `${index + 1}. ${file.renamed_name}`
+  );
+
+  let output =
+    `✅ RENAME COMPLETED!\n\nTotal Files: ${lines.length}\n\n`;
+
+  for (const line of lines) {
+    if ((output + line + "\n").length > 3500) {
+      await reply(env, chatId, output);
+      output = "";
+    }
+
+    output += line + "\n";
+  }
+
+  if (output) {
+    await reply(env, chatId, output);
+  }
 }
 
 async function collectRenameFile(env, message) {
@@ -347,7 +346,7 @@ async function collectRenameFile(env, message) {
     await reply(
       env,
       chatId,
-      "⚠️ Maximum 50 files reached.\nAb /rename done bhejo."
+      "⚠️ Maximum 50 files reached.\nAb /renamedone bhejo."
     );
 
     return true;
@@ -382,7 +381,7 @@ async function collectRenameFile(env, message) {
   return true;
 }
 
-// ORIGINAL DOCUMENT HANDLER - UNCHANGED
+// ORIGINAL DOCUMENT HANDLER
 
 async function renameDocument(env, message) {
   const document = message.document;
@@ -490,7 +489,7 @@ async function finishBatch(env, message) {
     SELECT id FROM bot_batches
     WHERE user_id = ? AND status = 'collecting'
     ORDER BY id DESC LIMIT 1
-  `).bind(userId, chatId).first();
+  `).bind(userId).first();
 
   if (!batch) {
     return reply(env, chatId, "❌ No active batch found. First send /post.");
@@ -530,7 +529,7 @@ async function cancelBatch(env, message) {
     SELECT id FROM bot_batches
     WHERE user_id = ? AND status = 'collecting'
     ORDER BY id DESC LIMIT 1
-  `).bind(userId, chatId).first();
+  `).bind(userId).first();
 
   if (!batch) {
     return reply(env, chatId, "❌ No active batch to cancel.");
@@ -757,6 +756,8 @@ export default {
         await removeCustomButton(env, message, args);
       } else if (command === "/rename") {
         await renameFilename(env, message, args);
+      } else if (command === "/renamedone") {
+        await finishRenameBatch(env, message);
       } else if (command === "/myid") {
         await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
       } else if (message.photo) {
