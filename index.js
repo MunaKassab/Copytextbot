@@ -45,6 +45,15 @@ async function initDB(env) {
       movie_name TEXT NOT NULL
     )
   `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS custom_buttons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
 }
 
 function extractMovieName(caption) {
@@ -76,7 +85,11 @@ async function startBot(env, message) {
         { command: "post", description: "Start movie batch" },
         { command: "done", description: "Finish batch" },
         { command: "cancel", description: "Cancel batch" },
-        { command: "myid", description: "Show my ID" }
+        { command: "myid", description: "Show my ID" },
+        { command: "addbutton", description: "Add custom button" },
+        { command: "buttons", description: "Show custom buttons" },
+        { command: "removebutton", description: "Remove custom button" },
+        { command: "rename", description: "Rename filename" }
       ]
     });
   } catch (error) {
@@ -86,8 +99,143 @@ async function startBot(env, message) {
   await reply(
     env,
     message.chat.id,
-    "Welcome to Filme Duniya Bot! 🎬\n\n/post - Start posting\n/done - Finish batch\n/cancel - Cancel batch\n/myid - Show your ID"
+    "Welcome to Filme Duniya Bot! 🎬\n\n" +
+    "/post - Start posting\n" +
+    "/done - Finish batch\n" +
+    "/cancel - Cancel batch\n" +
+    "/myid - Show your ID\n" +
+    "/addbutton Name | Link - Add button\n" +
+    "/buttons - Show buttons\n" +
+    "/removebutton ID - Remove button\n" +
+    "/rename filename.mkv - Rename filename"
   );
+}
+
+async function addCustomButton(env, message, text) {
+  const parts = text.split("|");
+  const name = (parts[0] || "").trim();
+  const url = (parts[1] || "").trim();
+
+  if (!name || !url) {
+    return reply(
+      env,
+      message.chat.id,
+      "❌ Format:\n/addbutton Button Name | https://example.com"
+    );
+  }
+
+  try {
+    const parsed = new URL(url);
+    if (!["https:", "http:"].includes(parsed.protocol)) {
+      throw new Error("Invalid URL");
+    }
+  } catch {
+    return reply(env, message.chat.id, "❌ Please enter a valid http/https link.");
+  }
+
+  const result = await env.DB.prepare(`
+    INSERT INTO custom_buttons (name, url)
+    VALUES (?, ?)
+  `).bind(name.substring(0, 64), url).run();
+
+  await reply(
+    env,
+    message.chat.id,
+    `✅ Button added!\n\nID: ${result.meta.last_row_id}\nName: ${name}`
+  );
+}
+
+async function showCustomButtons(env, message) {
+  const result = await env.DB.prepare(`
+    SELECT id, name, url FROM custom_buttons ORDER BY id ASC
+  `).all();
+
+  if (!result.results.length) {
+    return reply(env, message.chat.id, "No custom buttons found.");
+  }
+
+  const list = result.results.map(button =>
+    `ID: ${button.id}\nName: ${button.name}\nLink: ${button.url}`
+  );
+
+  await reply(env, message.chat.id, "🔘 CUSTOM BUTTONS\n\n" + list.join("\n\n"));
+}
+
+async function removeCustomButton(env, message, text) {
+  const id = Number(text.trim());
+
+  if (!Number.isInteger(id) || id <= 0) {
+    return reply(env, message.chat.id, "❌ Use: /removebutton ID");
+  }
+
+  const existing = await env.DB.prepare(`
+    SELECT id FROM custom_buttons WHERE id = ?
+  `).bind(id).first();
+
+  if (!existing) {
+    return reply(env, message.chat.id, "❌ Button ID not found.");
+  }
+
+  await env.DB.prepare(`
+    DELETE FROM custom_buttons WHERE id = ?
+  `).bind(id).run();
+
+  await reply(env, message.chat.id, `✅ Button ${id} removed.`);
+}
+
+async function getCustomButtonRows(env) {
+  const result = await env.DB.prepare(`
+    SELECT name, url FROM custom_buttons ORDER BY id ASC
+  `).all();
+
+  return result.results.map(button => [
+    { text: button.name, url: button.url }
+  ]);
+}
+
+async function renameFilename(env, message, args) {
+  if (!args) {
+    return reply(
+      env,
+      message.chat.id,
+      "❌ Use:\n/rename Movie_Name_2026.mkv"
+    );
+  }
+
+  const renamed = args.replace(/_/g, " ");
+
+  await reply(
+    env,
+    message.chat.id,
+    `✅ Renamed filename:\n\n${renamed}`
+  );
+}
+
+async function renameDocument(env, message) {
+  const document = message.document;
+
+  if (!document) return;
+
+  const originalName = document.file_name || "file";
+  const renamed = originalName.replace(/_/g, " ");
+
+  try {
+    await telegram(env, "sendDocument", {
+      chat_id: message.chat.id,
+      document: document.file_id,
+      caption: message.caption || "",
+      reply_markup: undefined
+    });
+
+    await reply(
+      env,
+      message.chat.id,
+      `✅ File received.\nFilename: ${renamed}\n\nNote: Telegram Bot API does not let a bot rename an existing file by reusing its file_id.`
+    );
+  } catch (error) {
+    console.log("Document error:", error.message);
+    await reply(env, message.chat.id, "❌ Document processing failed.");
+  }
 }
 
 async function startBatch(env, message) {
@@ -228,9 +376,7 @@ async function publishBatch(env, batchId) {
     SELECT chat_id FROM bot_batches WHERE id = ?
   `).bind(batchId).first();
 
-  if (!batch) {
-    throw new Error("Batch not found");
-  }
+  if (!batch) throw new Error("Batch not found");
 
   const posts = await env.DB.prepare(`
     SELECT file_id, caption, movie_name
@@ -240,6 +386,8 @@ async function publishBatch(env, batchId) {
 
   let successful = 0;
   let failed = 0;
+
+  const customRows = await getCustomButtonRows(env);
 
   for (const post of posts.results) {
     const keyboard = {
@@ -253,7 +401,8 @@ async function publishBatch(env, batchId) {
         [
           { text: "👥 Open Group", url: GROUP_LINK },
           { text: "🚀 Search Now", url: BOT_LINK }
-        ]
+        ],
+        ...customRows
       ]
     };
 
@@ -286,11 +435,8 @@ async function publishBatch(env, batchId) {
       console.log("Channel publish error:", error.message);
     }
 
-    if (groupOK && channelOK) {
-      successful++;
-    } else {
-      failed++;
-    }
+    if (groupOK && channelOK) successful++;
+    else failed++;
   }
 
   const status = failed === 0 ? "completed" : "partial";
@@ -386,7 +532,6 @@ export default {
 
       const update = await request.json();
 
-      // DEBUG LOG: Keep this INSIDE fetch, after reading update.
       console.log("BOT DEBUG:", {
         updateKeys: Object.keys(update),
         text: update.message?.text,
@@ -394,12 +539,12 @@ export default {
         ownerId: OWNER_ID,
         databaseConnected: !!env.DB,
         hasPhoto: !!update.message?.photo,
+        hasDocument: !!update.message?.document,
         hasCallback: !!update.callback_query
       });
 
       if (update.callback_query) {
         if (String(update.callback_query.from.id) !== OWNER_ID) {
-          console.log("Callback ignored: owner ID mismatch");
           return new Response("OK");
         }
 
@@ -409,10 +554,7 @@ export default {
 
       const message = update.message;
 
-      if (!message || !message.from) {
-        console.log("No message in update");
-        return new Response("OK");
-      }
+      if (!message || !message.from) return new Response("OK");
 
       if (String(message.from.id) !== OWNER_ID) {
         console.log("Message ignored: owner ID mismatch", message.from.id);
@@ -421,6 +563,7 @@ export default {
 
       const text = (message.text || "").trim();
       const command = text.split(/\s+/)[0].split("@")[0].toLowerCase();
+      const args = text.replace(/^\/\w+(?:@\w+)?\s*/, "").trim();
 
       console.log("COMMAND RECEIVED:", command || "(no text)");
 
@@ -432,10 +575,20 @@ export default {
         await finishBatch(env, message);
       } else if (command === "/cancel") {
         await cancelBatch(env, message);
+      } else if (command === "/addbutton") {
+        await addCustomButton(env, message, args);
+      } else if (command === "/buttons") {
+        await showCustomButtons(env, message);
+      } else if (command === "/removebutton") {
+        await removeCustomButton(env, message, args);
+      } else if (command === "/rename") {
+        await renameFilename(env, message, args);
       } else if (command === "/myid") {
         await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
       } else if (message.photo) {
         await receivePhoto(env, message);
+      } else if (message.document) {
+        await renameDocument(env, message);
       } else if (text.startsWith("/")) {
         await reply(env, message.chat.id, "❓ Unknown command. Use /start to see commands.");
       }
