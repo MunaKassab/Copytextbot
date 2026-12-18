@@ -1,10 +1,13 @@
-
 const OWNER_ID = "5054224811";
 const CHANNEL_ID = "-1005765336378";
 const GROUP_ID = "-1002025273561";
 
 const GROUP_LINK = "https://t.me/Filmeduniya_Bot";
 const BOT_LINK = "https://t.me/Filme_01_Adda_Bot";
+
+const TMDB_IMAGE = "https://image.tmdb.org/t/p/";
+const TMDB_NOTICE =
+  "This product uses the TMDB API but is not endorsed or certified by TMDB.";
 
 async function telegram(env, method, data) {
   const response = await fetch(
@@ -73,6 +76,7 @@ async function initDB(env) {
       renamed_name TEXT NOT NULL
     )
   `).run();
+
 }
 
 function extractMovieName(caption) {
@@ -96,6 +100,309 @@ async function reply(env, chatId, text, extra = {}) {
   });
 }
 
+/* =========================
+   TMDB API
+========================= */
+
+async function tmdb(env, path, params = {}) {
+  if (!env.TMDB_API_KEY) {
+    throw new Error("TMDB_API_KEY secret is missing.");
+  }
+
+  const url = new URL(`https://api.themoviedb.org/3${path}`);
+  url.searchParams.set("api_key", env.TMDB_API_KEY);
+
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) {
+      url.searchParams.set(key, String(value));
+    }
+  }
+
+  const response = await fetch(url.toString());
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(data.status_message || "TMDB request failed.");
+  }
+
+  return data;
+}
+
+function mediaLabel(type) {
+  return type === "tv" ? "Series" : "Movie";
+}
+
+function titleOf(item) {
+  return item.title || item.name || "Unknown title";
+}
+
+function yearOf(item) {
+  const date = item.release_date || item.first_air_date || "";
+  return date ? date.substring(0, 4) : "Year unknown";
+}
+
+async function searchTitles(env, chatId, query, direct = false) {
+  const data = await tmdb(env, "/search/multi", {
+    query,
+    include_adult: false,
+    language: "en-US",
+    page: 1
+  });
+
+  const results = (data.results || [])
+    .filter(item =>
+      ["movie", "tv"].includes(item.media_type) &&
+      (item.poster_path || item.backdrop_path)
+    )
+    .slice(0, 10);
+
+  if (!results.length) {
+    return reply(env, chatId, "❌ No movie or series found. Try another name.");
+  }
+
+  const keyboard = results.map(item => [{
+    text: `${item.media_type === "tv" ? "📺" : "🎬"} ${titleOf(item)} (${yearOf(item)})`,
+    callback_data: `pick|${item.media_type}|${item.id}|${direct ? "d" : "p"}`
+  }]);
+
+  await reply(
+    env,
+    chatId,
+    `🔎 Search results for: ${query}\n\nSelect a title:\n\n${TMDB_NOTICE}`,
+    { reply_markup: { inline_keyboard: keyboard } }
+  );
+}
+
+async function showProviders(env, chatId, type, id) {
+  const data = await tmdb(
+    env,
+    `/${type}/${id}/watch/providers`
+  );
+
+  const country = data.results?.IN;
+
+  const providers = [
+    ...(country?.flatrate || []),
+    ...(country?.free || []),
+    ...(country?.ads || []),
+    ...(country?.rent || []),
+    ...(country?.buy || [])
+  ];
+
+  const unique = [];
+  const seen = new Set();
+
+  for (const provider of providers) {
+    if (!seen.has(provider.provider_id)) {
+      seen.add(provider.provider_id);
+      unique.push(provider);
+    }
+  }
+
+  const keyboard = [[{
+    text: "🌐 All Platforms",
+    callback_data: `prov|${type}|${id}|0`
+  }]];
+
+  for (const provider of unique.slice(0, 18)) {
+    keyboard.push([{
+      text: provider.provider_name.substring(0, 50),
+      callback_data: `prov|${type}|${id}|${provider.provider_id}`
+    }]);
+  }
+
+  keyboard.push([{
+    text: "⬅️ Back",
+    callback_data: `back|${type}|${id}`
+  }]);
+
+  const message = unique.length
+    ? "📺 India OTT availability\n\nSelect a platform:"
+    : "⚠️ India mein watch-provider information available nahi hai.\n\nYou can still browse all TMDB artwork.";
+
+  if (!unique.length) {
+    keyboard.splice(1, keyboard.length - 1);
+  }
+
+  await reply(
+    env,
+    chatId,
+    `${message}\n\n${TMDB_NOTICE}`,
+    { reply_markup: { inline_keyboard: keyboard } }
+  );
+}
+
+async function showCategories(env, chatId, type, id, providerId = 0) {
+  const providerText = providerId === 0
+    ? "All Platforms"
+    : "Selected OTT provider";
+
+  await reply(
+    env,
+    chatId,
+    `🎨 Artwork categories\n\nPlatform filter: ${providerText}\n\nChoose artwork type:`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "🖼️ Posters", callback_data: `art|${type}|${id}|poster|0` }
+          ],
+          [
+            { text: "🌄 Backdrops", callback_data: `art|${type}|${id}|backdrop|0` }
+          ],
+          [
+            { text: "🏷️ Logos", callback_data: `art|${type}|${id}|logo|0` }
+          ],
+          [
+            { text: "⬅️ Back", callback_data: `back|${type}|${id}` }
+          ]
+        ]
+      }
+    }
+  );
+}
+
+/* =========================
+   ARTWORK DISPLAY
+========================= */
+
+async function showArtwork(env, chatId, type, id, category, index = 0) {
+  const data = await tmdb(env, `/${type}/${id}/images`);
+
+  const key = category === "poster"
+    ? "posters"
+    : category === "backdrop"
+      ? "backdrops"
+      : "logos";
+
+  const images = data[key] || [];
+
+  if (!images.length) {
+    return reply(env, chatId, "❌ Is category mein artwork available nahi hai.");
+  }
+
+  const position = Math.max(0, Math.min(index, images.length - 1));
+  const item = images[position];
+
+  const size = category === "poster" ? "original" : "original";
+  const imageUrl = `${TMDB_IMAGE}${size}${item.file_path}`;
+
+  const keyboard = [];
+
+  const navigation = [];
+
+  if (position > 0) {
+    navigation.push({
+      text: "⬅️ Previous",
+      callback_data: `img|${type}|${id}|${category}|${position - 1}`
+    });
+  }
+
+  if (position < images.length - 1) {
+    navigation.push({
+      text: "Next ➡️",
+      callback_data: `img|${type}|${id}|${category}|${position + 1}`
+    });
+  }
+
+  if (navigation.length) keyboard.push(navigation);
+
+  keyboard.push([{
+    text: "🌐 Original Image URL",
+    url: imageUrl
+  }]);
+
+  keyboard.push([{
+    text: "⬅️ Categories",
+    callback_data: `art|${type}|${id}|${category}|0`
+  }]);
+
+  await telegram(env, "sendPhoto", {
+    chat_id: chatId,
+    photo: imageUrl,
+    caption:
+      `🎬 ${mediaLabel(type)} Artwork\n` +
+      `🖼️ Type: ${category}\n` +
+      `📄 Image: ${position + 1}/${images.length}\n\n` +
+      TMDB_NOTICE,
+    reply_markup: { inline_keyboard: keyboard }
+  });
+}
+
+/* =========================
+   YOUTUBE THUMBNAIL
+========================= */
+
+function extractYoutubeId(input) {
+  try {
+    const url = new URL(input);
+
+    let id = "";
+
+    if (url.hostname.includes("youtu.be")) {
+      id = url.pathname.slice(1);
+    } else if (url.hostname.includes("youtube.com")) {
+      id = url.searchParams.get("v") || "";
+
+      if (!id && url.pathname.startsWith("/shorts/")) {
+        id = url.pathname.split("/")[2] || "";
+      }
+
+      if (!id && url.pathname.startsWith("/embed/")) {
+        id = url.pathname.split("/")[2] || "";
+      }
+    }
+
+    return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+async function sendYoutubeThumbnail(env, message, input) {
+  const chatId = message.chat.id;
+  const id = extractYoutubeId(input);
+
+  if (!id) {
+    return reply(
+      env,
+      chatId,
+      "❌ Invalid YouTube link.\n\nExample:\n/ythl https://youtu.be/VIDEO_ID"
+    );
+  }
+
+  const maxres = `https://img.youtube.com/vi/${id}/maxresdefault.jpg`;
+  const high = `https://img.youtube.com/vi/${id}/hqdefault.jpg`;
+
+  try {
+    await telegram(env, "sendPhoto", {
+      chat_id: chatId,
+      photo: maxres,
+      caption: `🎬 YouTube Thumbnail\n\nVideo ID: ${id}`,
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "🌐 Open Thumbnail", url: maxres }
+        ]]
+      }
+    });
+  } catch (error) {
+    await telegram(env, "sendPhoto", {
+      chat_id: chatId,
+      photo: high,
+      caption: `🎬 YouTube Thumbnail\n\nVideo ID: ${id}`,
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "🌐 Open Thumbnail", url: high }
+        ]]
+      }
+    });
+  }
+}
+
+/* =========================
+   BOT START
+========================= */
+
 async function startBot(env, message) {
   try {
     await telegram(env, "setMyCommands", {
@@ -109,7 +416,10 @@ async function startBot(env, message) {
         { command: "buttons", description: "Show custom buttons" },
         { command: "removebutton", description: "Remove custom button" },
         { command: "rename", description: "Start rename batch" },
-        { command: "renamedone", description: "Finish rename batch" }
+        { command: "renamedone", description: "Finish rename batch" },
+        { command: "p", description: "Search movie and OTT" },
+        { command: "tmdb", description: "Direct TMDB search" },
+        { command: "ythl", description: "YouTube thumbnail" }
       ]
     });
   } catch (error) {
@@ -120,7 +430,7 @@ async function startBot(env, message) {
     env,
     message.chat.id,
     "Welcome to Filme Duniya Bot! 🎬\n\n" +
-    "/post - Start posting\n" +
+    "/post - Start movie batch\n" +
     "/done - Finish movie batch\n" +
     "/cancel - Cancel movie batch\n" +
     "/myid - Show your ID\n" +
@@ -128,9 +438,17 @@ async function startBot(env, message) {
     "/buttons - Show buttons\n" +
     "/removebutton ID - Remove button\n" +
     "/rename - Start rename batch\n" +
-    "/renamedone - Finish rename batch"
+    "/renamedone - Finish rename batch\n\n" +
+    "/p Movie Name - Search with OTT selection\n" +
+    "/tmdb Movie Name - Direct TMDB search\n" +
+    "/ythl YouTube Link - Get thumbnail\n\n" +
+    TMDB_NOTICE
   );
 }
+
+/* =========================
+   ORIGINAL BATCH SYSTEM
+========================= */
 
 async function addCustomButton(env, message, text) {
   const parts = text.split("|");
@@ -410,6 +728,7 @@ async function renameDocument(env, message) {
   }
 }
 
+
 async function startBatch(env, message) {
   const userId = String(message.from.id);
   const chatId = String(message.chat.id);
@@ -550,6 +869,8 @@ async function publishBatch(env, batchId) {
 
   if (!batch) throw new Error("Batch not found");
 
+  const customRows = await getCustomButtonRows(env);
+
   const posts = await env.DB.prepare(`
     SELECT file_id, caption, movie_name
     FROM bot_posts WHERE batch_id = ?
@@ -559,17 +880,13 @@ async function publishBatch(env, batchId) {
   let successful = 0;
   let failed = 0;
 
-  const customRows = await getCustomButtonRows(env);
-
   for (const post of posts.results) {
     const keyboard = {
       inline_keyboard: [
-        [
-          {
-            text: "📋 Copy Movie Name",
-            copy_text: { text: post.movie_name.substring(0, 256) }
-          }
-        ],
+        [{
+          text: "📋 Copy Movie Name",
+          copy_text: { text: post.movie_name.substring(0, 256) }
+        }],
         [
           { text: "👥 Open Group", url: GROUP_LINK },
           { text: "🚀 Search Now", url: BOT_LINK }
@@ -607,8 +924,11 @@ async function publishBatch(env, batchId) {
       console.log("Channel publish error:", error.message);
     }
 
-    if (groupOK && channelOK) successful++;
-    else failed++;
+    if (groupOK && channelOK) {
+      successful++;
+    } else {
+      failed++;
+    }
   }
 
   const status = failed === 0 ? "completed" : "partial";
@@ -624,39 +944,47 @@ async function publishBatch(env, batchId) {
   );
 }
 
+/* =========================
+   CALLBACK HANDLER
+========================= */
+
 async function handleCallback(env, ctx, query) {
   const userId = String(query.from.id);
+  const callbackData = query.data || "";
+  const parts = callbackData.includes("|")
+    ? callbackData.split("|")
+    : callbackData.split(":");
+  const action = parts[0];
 
-  await telegram(env, "answerCallbackQuery", {
-    callback_query_id: query.id
-  });
+  if (action === "publish" || action === "cancel") {
+    const batchId = Number((query.data || "").split(":")[1]);
 
-  const [action, idText] = (query.data || "").split(":");
-  const batchId = Number(idText);
+    if (!Number.isInteger(batchId)) return;
 
-  if (!Number.isInteger(batchId)) return;
+    const batch = await env.DB.prepare(`
+      SELECT user_id, chat_id, status
+      FROM bot_batches WHERE id = ?
+    `).bind(batchId).first();
 
-  const batch = await env.DB.prepare(`
-    SELECT user_id, chat_id, status
-    FROM bot_batches WHERE id = ?
-  `).bind(batchId).first();
+    if (!batch || batch.user_id !== userId) return;
 
-  if (!batch || batch.user_id !== userId) return;
+    await telegram(env, "answerCallbackQuery", {
+      callback_query_id: query.id
+    });
 
-  if (action === "cancel") {
-    if (batch.status !== "collecting") {
-      return reply(env, batch.chat_id, "⚠️ This batch is already processed.");
+    if (action === "cancel") {
+      if (batch.status !== "collecting") {
+        return reply(env, batch.chat_id, "⚠️ This batch is already processed.");
+      }
+
+      await env.DB.prepare(`
+        UPDATE bot_batches SET status = 'cancelled'
+        WHERE id = ?
+      `).bind(batchId).run();
+
+      return reply(env, batch.chat_id, "❌ Batch cancelled.");
     }
 
-    await env.DB.prepare(`
-      UPDATE bot_batches SET status = 'cancelled'
-      WHERE id = ?
-    `).bind(batchId).run();
-
-    return reply(env, batch.chat_id, "❌ Batch cancelled.");
-  }
-
-  if (action === "publish") {
     if (batch.status !== "collecting") {
       return reply(env, batch.chat_id, "⚠️ This batch is already processed.");
     }
@@ -680,8 +1008,79 @@ async function handleCallback(env, ctx, query) {
         await reply(env, batch.chat_id, "❌ Publishing failed. Check Cloudflare Logs.");
       })
     );
+
+    return;
+  }
+
+  await telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id
+  });
+
+  if (action === "pick") {
+    const [, type, id, mode] = parts;
+
+    if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
+
+    if (mode === "d") {
+      return showCategories(env, query.message.chat.id, type, id, 0);
+    }
+
+    return showProviders(env, query.message.chat.id, type, id);
+  }
+
+  if (action === "prov") {
+    const [, type, id, providerId] = parts;
+
+    if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
+
+    return showCategories(
+      env,
+      query.message.chat.id,
+      type,
+      id,
+      Number(providerId)
+    );
+  }
+
+  if (action === "art") {
+    const [, type, id, category] = parts;
+
+    if (!["movie", "tv"].includes(type)) return;
+    if (!/^\d+$/.test(id || "")) return;
+    if (!["poster", "backdrop", "logo"].includes(category)) return;
+
+    return showArtwork(env, query.message.chat.id, type, id, category, 0);
+  }
+
+  if (action === "img") {
+    const [, type, id, category, index] = parts;
+
+    if (!["movie", "tv"].includes(type)) return;
+    if (!/^\d+$/.test(id || "") || !/^\d+$/.test(index || "")) return;
+    if (!["poster", "backdrop", "logo"].includes(category)) return;
+
+    return showArtwork(
+      env,
+      query.message.chat.id,
+      type,
+      id,
+      category,
+      Number(index)
+    );
+  }
+
+  if (action === "back") {
+    const [, type, id] = parts;
+
+    if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
+
+    return showProviders(env, query.message.chat.id, type, id);
   }
 }
+
+/* =========================
+   CLOUDFLARE WORKER
+========================= */
 
 export default {
   async fetch(request, env, ctx) {
@@ -718,6 +1117,7 @@ export default {
 
       if (update.callback_query) {
         if (String(update.callback_query.from.id) !== OWNER_ID) {
+          console.log("Callback ignored: owner ID mismatch");
           return new Response("OK");
         }
 
@@ -727,7 +1127,10 @@ export default {
 
       const message = update.message;
 
-      if (!message || !message.from) return new Response("OK");
+      if (!message || !message.from) {
+        console.log("No message in update");
+        return new Response("OK");
+      }
 
       if (String(message.from.id) !== OWNER_ID) {
         console.log("Message ignored: owner ID mismatch", message.from.id);
@@ -736,7 +1139,7 @@ export default {
 
       const text = (message.text || "").trim();
       const command = text.split(/\s+/)[0].split("@")[0].toLowerCase();
-      const args = text.replace(/^\/\w+(?:@\w+)?\s*/, "").trim();
+      const args = text.substring(text.split(/\s+/)[0].length).trim();
 
       console.log("COMMAND RECEIVED:", command || "(no text)");
 
@@ -760,14 +1163,26 @@ export default {
         await finishRenameBatch(env, message);
       } else if (command === "/myid") {
         await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
-      } else if (message.photo) {
-        await receivePhoto(env, message);
+      } else if (command === "/p" || command === "/tmdb") {
+        if (!args) {
+          await reply(env, message.chat.id, "❌ Movie name likho.\nExample: /p Avengers");
+        } else {
+          await searchTitles(env, message.chat.id, args, command === "/tmdb");
+        }
+      } else if (command === "/ythl") {
+        if (!args) {
+          await reply(env, message.chat.id, "❌ YouTube link bhejo.\nExample: /ythl https://youtu.be/VIDEO_ID");
+        } else {
+          await sendYoutubeThumbnail(env, message, args);
+        }
       } else if (message.document || message.video) {
         const collected = await collectRenameFile(env, message);
 
         if (!collected && message.document) {
           await renameDocument(env, message);
         }
+      } else if (message.photo) {
+        await receivePhoto(env, message);
       } else if (text.startsWith("/")) {
         await reply(env, message.chat.id, "❓ Unknown command. Use /start to see commands.");
       }
@@ -775,6 +1190,7 @@ export default {
       return new Response("OK");
     } catch (error) {
       console.log("WEBHOOK ERROR:", error.stack || error.message);
+
       return new Response("Internal error", { status: 500 });
     }
   }
