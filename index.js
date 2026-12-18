@@ -127,7 +127,9 @@ async function tmdb(env, path, params = {}) {
     }
   }
 
-  const response = await fetch(url.toString());
+  const response = await fetch(url.toString(), {
+    signal: AbortSignal.timeout(12000)
+  });
   const data = await response.json();
 
   if (!response.ok) {
@@ -497,6 +499,10 @@ async function sortArtworkByTitle(env, type, id, images, allowScan = true) {
       worker(),
       worker()
     ]);
+
+    if (results.some(result => result.matched === undefined)) {
+      return null;
+    }
 
     return results
       .sort((a, b) => Number(b.matched) - Number(a.matched))
@@ -1410,6 +1416,18 @@ async function handleCallback(env, ctx, query) {
    CLOUDFLARE WORKER
 ========================= */
 
+let dbInitPromise = null;
+
+async function ensureDB(env) {
+  if (!dbInitPromise) {
+    dbInitPromise = initDB(env).catch(error => {
+      dbInitPromise = null;
+      throw error;
+    });
+  }
+  await dbInitPromise;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method !== "POST") {
@@ -1427,7 +1445,7 @@ export default {
         return new Response("DB binding missing", { status: 500 });
       }
 
-      await initDB(env);
+      await ensureDB(env);
 
       const update = await request.json();
 
