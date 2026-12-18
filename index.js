@@ -113,10 +113,22 @@ async function reply(env, chatId, text, extra = {}) {
    TMDB API
 ========================= */
 
+const tmdbMemoryCache = new Map();
+
 async function tmdb(env, path, params = {}) {
   if (!env.TMDB_API_KEY) {
     throw new Error("TMDB_API_KEY secret is missing.");
   }
+
+  const cacheKey = path + JSON.stringify(
+    Object.entries(params).sort(([a], [b]) => a.localeCompare(b))
+  );
+
+  const cached = tmdbMemoryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+  if (cached) tmdbMemoryCache.delete(cacheKey);
 
   const url = new URL(`https://api.themoviedb.org/3${path}`);
   url.searchParams.set("api_key", env.TMDB_API_KEY);
@@ -134,6 +146,15 @@ async function tmdb(env, path, params = {}) {
 
   if (!response.ok) {
     throw new Error(data.status_message || "TMDB request failed.");
+  }
+
+  tmdbMemoryCache.set(cacheKey, {
+    data,
+    expiresAt: Date.now() + 180000
+  });
+
+  if (tmdbMemoryCache.size > 100) {
+    tmdbMemoryCache.delete(tmdbMemoryCache.keys().next().value);
   }
 
   return data;
@@ -514,6 +535,9 @@ async function sortArtworkByTitle(env, type, id, images, allowScan = true) {
   }
 }
 
+const artworkOrderCache = new Map();
+const artworkSortPending = new Set();
+
 async function showArtwork(
   env, message, type, id, category,
   index = 0, providerId = 0, language = "all", ctx = null
@@ -539,17 +563,61 @@ async function showArtwork(
   }
 
   if (category === "poster" || category === "backdrop") {
-    const sortedImages = await sortArtworkByTitle(
-      env, type, id, images, false
-    );
+    const orderKey = `${type}:${id}:${category}:${language}`;
+    let cachedOrder = artworkOrderCache.get(orderKey);
 
-    if (sortedImages) {
-      images = sortedImages;
-    } else if (ctx) {
-      ctx.waitUntil(
-        sortArtworkByTitle(env, type, id, images, true)
-          .catch(error => console.log("Background OCR error:", error.message))
+    if (cachedOrder && cachedOrder.expiresAt > Date.now()) {
+      const positions = new Map(
+        cachedOrder.filePaths.map((path, i) => [path, i])
       );
+
+      images = [...images].sort(
+        (a, b) =>
+          (positions.get(a.file_path) ?? 999999) -
+          (positions.get(b.file_path) ?? 999999)
+      );
+    } else {
+      if (cachedOrder) artworkOrderCache.delete(orderKey);
+
+      const dbSorted = await sortArtworkByTitle(
+        env, type, id, images, false
+      );
+
+      if (dbSorted) {
+        images = dbSorted;
+
+        artworkOrderCache.set(orderKey, {
+          filePaths: images.map(item => item.file_path),
+          expiresAt: Date.now() + 300000
+        });
+      } else if (ctx && !artworkSortPending.has(orderKey)) {
+        artworkSortPending.add(orderKey);
+
+        ctx.waitUntil((async () => {
+          try {
+            const sorted = await sortArtworkByTitle(
+              env, type, id, images, true
+            );
+
+            if (sorted) {
+              artworkOrderCache.set(orderKey, {
+                filePaths: sorted.map(item => item.file_path),
+                expiresAt: Date.now() + 300000
+              });
+
+              if (artworkOrderCache.size > 100) {
+                artworkOrderCache.delete(
+                  artworkOrderCache.keys().next().value
+                );
+              }
+            }
+          } catch (error) {
+            console.log("Background OCR error:", error.message);
+          } finally {
+            artworkSortPending.delete(orderKey);
+          }
+        })());
+      }
     }
   }
 
