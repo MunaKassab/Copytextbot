@@ -142,43 +142,80 @@ function yearOf(item) {
 }
 
 async function searchTitles(env, chatId, query, direct = false) {
-  const data = await tmdb(env, "/search/multi", {
-    query,
-    include_adult: false,
-    language: "en-US",
-    page: 1
-  });
+  const yearMatch = query.match(/\b(19\d{2}|20\d{2})\b/);
+  const cleanQuery = query.replace(/\b(19\d{2}|20\d{2})\b/g, "").trim() || query;
 
-  const results = (data.results || [])
-    .filter(item =>
-      ["movie", "tv"].includes(item.media_type) &&
-      (item.poster_path || item.backdrop_path)
-    )
-    .slice(0, 10);
+  const [movieData, tvData] = await Promise.all([
+    tmdb(env, "/search/movie", {
+      query: cleanQuery,
+      include_adult: false,
+      language: "en-US",
+      page: 1,
+      ...(yearMatch ? { year: Number(yearMatch[1]) } : {})
+    }),
+    tmdb(env, "/search/tv", {
+      query: cleanQuery,
+      include_adult: false,
+      language: "en-US",
+      page: 1,
+      ...(yearMatch ? { first_air_date_year: Number(yearMatch[1]) } : {})
+    })
+  ]);
 
-  if (!results.length) {
-    return reply(env, chatId, "❌ No movie or series found. Try another name.");
+  const normalize = value =>
+    String(value || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]/g, "");
+
+  const wanted = normalize(cleanQuery);
+
+  const results = [
+    ...(movieData.results || []).map(x => ({ ...x, media_type: "movie" })),
+    ...(tvData.results || []).map(x => ({ ...x, media_type: "tv" }))
+  ].filter(x => !x.adult && (x.poster_path || x.backdrop_path));
+
+  const unique = new Map();
+  for (const item of results) {
+    unique.set(`${item.media_type}-${item.id}`, item);
   }
 
-  const keyboard = results.map(item => [{
-    text: `${item.media_type === "tv" ? "📺" : "🎬"} ${titleOf(item)} (${yearOf(item)})`,
+  const ranked = [...unique.values()].map(item => {
+    const name = normalize(titleOf(item));
+    const exact = name === wanted;
+    const starts = name.startsWith(wanted) || wanted.startsWith(name);
+    const score =
+      (exact ? 100000 : starts ? 10000 : name.includes(wanted) ? 3000 : 0) +
+      Number(item.vote_count || 0) * 0.1 +
+      Number(item.popularity || 0);
+
+    return { item, score };
+  }).sort((a, b) => b.score - a.score)
+    .slice(0, 10)
+    .map(x => x.item);
+
+  if (!ranked.length) {
+    return reply(env, chatId, "❌ No movie or series found. Try the exact title or add its release year.");
+  }
+
+  const keyboard = ranked.map(item => [{
+    text: `${item.media_type === "tv" ? "📺" : "🎬"} ${titleOf(item)} (${yearOf(item) || "Year N/A"})`,
     callback_data: `pick|${item.media_type}|${item.id}|${direct ? "d" : "p"}`
   }]);
 
-  await reply(
-    env,
-    chatId,
-    `🔎 Search results for: ${query}\n\nSelect a title:\n\n${TMDB_NOTICE}`,
-    { reply_markup: { inline_keyboard: keyboard } }
-  );
+  const first = ranked[0];
+  const imagePath = first.poster_path || first.backdrop_path;
+  const imageUrl = `${TMDB_IMAGE}w500${imagePath}`;
+
+  await telegram(env, "sendPhoto", {
+    chat_id: chatId,
+    photo: imageUrl,
+    caption: `🔎 TMDB results for: ${query}\n\nSelect the correct title below.\n\n${TMDB_NOTICE}`,
+    reply_markup: { inline_keyboard: keyboard }
+  });
 }
 
-async function showProviders(env, chatId, type, id) {
-  const data = await tmdb(
-    env,
-    `/${type}/${id}/watch/providers`
-  );
-
+async function showProviders(env, message, type, id) {
+  const data = await tmdb(env, `/${type}/${id}/watch/providers`);
   const country = data.results?.IN;
 
   const providers = [
@@ -212,61 +249,47 @@ async function showProviders(env, chatId, type, id) {
   }
 
   keyboard.push([{
-    text: "⬅️ Back",
-    callback_data: `back|${type}|${id}`
+    text: "⬅️ Artwork Categories",
+    callback_data: `cats|${type}|${id}|0`
   }]);
 
-  const message = unique.length
+  const messageText = unique.length
     ? "📺 India OTT availability\n\nSelect a platform:"
-    : "⚠️ India mein watch-provider information available nahi hai.\n\nYou can still browse all TMDB artwork.";
+    : "⚠️ India watch-provider information is unavailable.\n\nYou can still browse all TMDB artwork.";
 
-  if (!unique.length) {
-    keyboard.splice(1, keyboard.length - 1);
-  }
-
-  await reply(
-    env,
-    chatId,
-    `${message}\n\n${TMDB_NOTICE}`,
-    { reply_markup: { inline_keyboard: keyboard } }
-  );
+  await telegram(env, "editMessageCaption", {
+    chat_id: message.chat.id,
+    message_id: message.message_id,
+    caption: `${messageText}\n\n${TMDB_NOTICE}`,
+    reply_markup: { inline_keyboard: keyboard }
+  });
 }
 
-async function showCategories(env, chatId, type, id, providerId = 0) {
+async function showCategories(env, message, type, id, providerId = 0) {
   const providerText = providerId === 0
     ? "All Platforms"
     : "Selected OTT provider";
 
-  await reply(
-    env,
-    chatId,
-    `🎨 Artwork categories\n\nPlatform filter: ${providerText}\n\nChoose artwork type:`,
-    {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "🖼️ Posters", callback_data: `art|${type}|${id}|poster|0` }
-          ],
-          [
-            { text: "🌄 Backdrops", callback_data: `art|${type}|${id}|backdrop|0` }
-          ],
-          [
-            { text: "🏷️ Logos", callback_data: `art|${type}|${id}|logo|0` }
-          ],
-          [
-            { text: "⬅️ Back", callback_data: `back|${type}|${id}` }
-          ]
-        ]
-      }
+  await telegram(env, "editMessageCaption", {
+    chat_id: message.chat.id,
+    message_id: message.message_id,
+    caption: `🎨 Artwork categories\n\nPlatform filter: ${providerText}\n\nChoose artwork type:\n\n${TMDB_NOTICE}`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "🖼️ Posters", callback_data: `art|${type}|${id}|poster|0|${providerId}` }],
+        [{ text: "🌄 Backdrops", callback_data: `art|${type}|${id}|backdrop|0|${providerId}` }],
+        [{ text: "🏷️ Logos", callback_data: `art|${type}|${id}|logo|0|${providerId}` }],
+        [{ text: "⬅️ Back", callback_data: `back|${type}|${id}` }]
+      ]
     }
-  );
+  });
 }
 
 /* =========================
    ARTWORK DISPLAY
 ========================= */
 
-async function showArtwork(env, chatId, type, id, category, index = 0) {
+async function showArtwork(env, message, type, id, category, index = 0, providerId = 0) {
   const data = await tmdb(env, `/${type}/${id}/images`);
 
   const key = category === "poster"
@@ -278,53 +301,58 @@ async function showArtwork(env, chatId, type, id, category, index = 0) {
   const images = data[key] || [];
 
   if (!images.length) {
-    return reply(env, chatId, "❌ Is category mein artwork available nahi hai.");
+    return telegram(env, "editMessageCaption", {
+      chat_id: message.chat.id,
+      message_id: message.message_id,
+      caption: `❌ No ${category} artwork available.\n\n${TMDB_NOTICE}`,
+      reply_markup: {
+        inline_keyboard: [[{
+          text: "⬅️ Categories",
+          callback_data: `cats|${type}|${id}|${providerId}`
+        }]]
+      }
+    });
   }
 
   const position = Math.max(0, Math.min(index, images.length - 1));
   const item = images[position];
-
-  const size = category === "poster" ? "original" : "original";
-  const imageUrl = `${TMDB_IMAGE}${size}${item.file_path}`;
-
-  const keyboard = [];
+  const imageUrl = `${TMDB_IMAGE}original${item.file_path}`;
 
   const navigation = [];
-
   if (position > 0) {
     navigation.push({
       text: "⬅️ Previous",
-      callback_data: `img|${type}|${id}|${category}|${position - 1}`
+      callback_data: `img|${type}|${id}|${category}|${position - 1}|${providerId}`
     });
   }
-
   if (position < images.length - 1) {
     navigation.push({
       text: "Next ➡️",
-      callback_data: `img|${type}|${id}|${category}|${position + 1}`
+      callback_data: `img|${type}|${id}|${category}|${position + 1}|${providerId}`
     });
   }
 
+  const keyboard = [];
   if (navigation.length) keyboard.push(navigation);
 
-  keyboard.push([{
-    text: "🌐 Original Image URL",
-    url: imageUrl
-  }]);
-
+  keyboard.push([{ text: "🌐 Original Image URL", url: imageUrl }]);
   keyboard.push([{
     text: "⬅️ Categories",
-    callback_data: `art|${type}|${id}|${category}|0`
+    callback_data: `cats|${type}|${id}|${providerId}`
   }]);
 
-  await telegram(env, "sendPhoto", {
-    chat_id: chatId,
-    photo: imageUrl,
-    caption:
-      `🎬 ${mediaLabel(type)} Artwork\n` +
-      `🖼️ Type: ${category}\n` +
-      `📄 Image: ${position + 1}/${images.length}\n\n` +
-      TMDB_NOTICE,
+  await telegram(env, "editMessageMedia", {
+    chat_id: message.chat.id,
+    message_id: message.message_id,
+    media: {
+      type: "photo",
+      media: imageUrl,
+      caption:
+        `🎬 ${mediaLabel(type)} Artwork\n` +
+        `🖼️ Type: ${category}\n` +
+        `📄 Image: ${position + 1}/${images.length}\n\n` +
+        TMDB_NOTICE
+    },
     reply_markup: { inline_keyboard: keyboard }
   });
 }
@@ -1022,10 +1050,10 @@ async function handleCallback(env, ctx, query) {
     if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
 
     if (mode === "d") {
-      return showCategories(env, query.message.chat.id, type, id, 0);
+      return showCategories(env, query.message, type, id, 0);
     }
 
-    return showProviders(env, query.message.chat.id, type, id);
+    return showProviders(env, query.message, type, id);
   }
 
   if (action === "prov") {
@@ -1035,7 +1063,7 @@ async function handleCallback(env, ctx, query) {
 
     return showCategories(
       env,
-      query.message.chat.id,
+      query.message,
       type,
       id,
       Number(providerId)
@@ -1043,13 +1071,13 @@ async function handleCallback(env, ctx, query) {
   }
 
   if (action === "art") {
-    const [, type, id, category] = parts;
+    const [, type, id, category, startIndex, providerId] = parts;
 
     if (!["movie", "tv"].includes(type)) return;
     if (!/^\d+$/.test(id || "")) return;
     if (!["poster", "backdrop", "logo"].includes(category)) return;
 
-    return showArtwork(env, query.message.chat.id, type, id, category, 0);
+    return showArtwork(env, query.message, type, id, category, 0, Number(parts[5] || 0));
   }
 
   if (action === "img") {
@@ -1061,12 +1089,19 @@ async function handleCallback(env, ctx, query) {
 
     return showArtwork(
       env,
-      query.message.chat.id,
+      query.message,
       type,
       id,
       category,
-      Number(index)
+      Number(index),
+      Number(parts[5] || 0)
     );
+  }
+
+  if (action === "cats") {
+    const [, type, id, providerId] = parts;
+    if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
+    return showCategories(env, query.message, type, id, Number(providerId || 0));
   }
 
   if (action === "back") {
@@ -1074,7 +1109,7 @@ async function handleCallback(env, ctx, query) {
 
     if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
 
-    return showProviders(env, query.message.chat.id, type, id);
+    return showProviders(env, query.message, type, id);
   }
 }
 
