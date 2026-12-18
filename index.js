@@ -289,7 +289,71 @@ async function showCategories(env, message, type, id, providerId = 0) {
    ARTWORK DISPLAY
 ========================= */
 
-async function showArtwork(env, message, type, id, category, index = 0, providerId = 0) {
+
+function uniqueArtwork(images) {
+  const seen = new Set();
+  return images.filter(item => {
+    if (!item.file_path || seen.has(item.file_path)) return false;
+    seen.add(item.file_path);
+    return true;
+  });
+}
+
+function posterLanguageName(code) {
+  const names = {
+    en: "English", hi: "Hindi", kn: "Kannada",
+    ur: "Urdu", ta: "Tamil", te: "Telugu",
+    ml: "Malayalam", bn: "Bengali", mr: "Marathi",
+    pa: "Punjabi", gu: "Gujarati", fr: "French",
+    es: "Spanish", de: "German", ja: "Japanese",
+    ko: "Korean", zh: "Chinese", ar: "Arabic",
+    ru: "Russian", it: "Italian", pt: "Portuguese",
+    tr: "Turkish", th: "Thai", id: "Indonesian"
+  };
+  return names[code] || code.toUpperCase();
+}
+
+async function showPosterLanguages(env, message, type, id, providerId = 0) {
+  const data = await tmdb(env, `/${type}/${id}/images`);
+  const posters = uniqueArtwork(data.posters || []);
+
+  const languages = [...new Set(
+    posters.map(item => item.iso_639_1).filter(Boolean)
+  )].sort();
+
+  const rows = [];
+
+  rows.push([{
+    text: `🌐 All Languages (${posters.length})`,
+    callback_data: `lang|${type}|${id}|all|0|${providerId}`
+  }]);
+
+  for (const code of languages) {
+    const count = posters.filter(item => item.iso_639_1 === code).length;
+    rows.push([{
+      text: `${posterLanguageName(code)} (${count})`,
+      callback_data: `lang|${type}|${id}|${code}|0|${providerId}`
+    }]);
+  }
+
+  rows.push([{
+    text: "⬅️ Back to Posters",
+    callback_data: `art|${type}|${id}|poster|0|${providerId}`
+  }]);
+
+  return telegram(env, "editMessageCaption", {
+    chat_id: message.chat.id,
+    message_id: message.message_id,
+    caption: `🌐 **Select Poster Language**\n\nAvailable languages: ${languages.length}\nUnique posters: ${posters.length}\n\n${TMDB_NOTICE}`,
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: rows }
+  });
+}
+
+async function showArtwork(
+  env, message, type, id, category,
+  index = 0, providerId = 0, language = "all"
+) {
   const data = await tmdb(env, `/${type}/${id}/images`);
 
   const key = category === "poster"
@@ -298,7 +362,15 @@ async function showArtwork(env, message, type, id, category, index = 0, provider
       ? "backdrops"
       : "logos";
 
-  const images = data[key] || [];
+  let images = data[key] || [];
+
+  if (category === "poster") {
+    images = uniqueArtwork(images);
+
+    if (language !== "all") {
+      images = images.filter(item => item.iso_639_1 === language);
+    }
+  }
 
   if (!images.length) {
     return telegram(env, "editMessageCaption", {
@@ -319,21 +391,30 @@ async function showArtwork(env, message, type, id, category, index = 0, provider
   const imageUrl = `${TMDB_IMAGE}original${item.file_path}`;
 
   const navigation = [];
+
   if (position > 0) {
     navigation.push({
       text: "⬅️ Previous",
-      callback_data: `img|${type}|${id}|${category}|${position - 1}|${providerId}`
+      callback_data: `img|${type}|${id}|${category}|${position - 1}|${providerId}|${language}`
     });
   }
+
   if (position < images.length - 1) {
     navigation.push({
       text: "Next ➡️",
-      callback_data: `img|${type}|${id}|${category}|${position + 1}|${providerId}`
+      callback_data: `img|${type}|${id}|${category}|${position + 1}|${providerId}|${language}`
     });
   }
 
   const keyboard = [];
   if (navigation.length) keyboard.push(navigation);
+
+  if (category === "poster") {
+    keyboard.push([{
+      text: "🌐 Language",
+      callback_data: `langs|${type}|${id}|${providerId}`
+    }]);
+  }
 
   keyboard.push([{ text: "🌐 Original Image URL", url: imageUrl }]);
   keyboard.push([{
@@ -341,7 +422,11 @@ async function showArtwork(env, message, type, id, category, index = 0, provider
     callback_data: `cats|${type}|${id}|${providerId}`
   }]);
 
-  await telegram(env, "editMessageMedia", {
+  const languageLabel = category === "poster"
+    ? (language === "all" ? "All Languages" : posterLanguageName(language))
+    : "";
+
+  return telegram(env, "editMessageMedia", {
     chat_id: message.chat.id,
     message_id: message.message_id,
     media: {
@@ -350,6 +435,7 @@ async function showArtwork(env, message, type, id, category, index = 0, provider
       caption:
         `🎬 ${mediaLabel(type)} Artwork\n` +
         `🖼️ Type: ${category}\n` +
+        (category === "poster" ? `🌐 Language: ${languageLabel}\n` : "") +
         `📄 Image: ${position + 1}/${images.length}\n\n` +
         TMDB_NOTICE
     },
@@ -1094,7 +1180,37 @@ async function handleCallback(env, ctx, query) {
       id,
       category,
       Number(index),
-      Number(parts[5] || 0)
+      Number(parts[5] || 0),
+      parts[6] || "all"
+    );
+  }
+
+  if (action === "langs") {
+    const [, type, id, providerId] = parts;
+
+    if (!["movie", "tv"].includes(type) || !/^\d+$/.test(id || "")) return;
+
+    return showPosterLanguages(
+      env, query.message, type, id, Number(providerId || 0)
+    );
+  }
+
+  if (action === "lang") {
+    const [, type, id, language, index, providerId] = parts;
+
+    if (!["movie", "tv"].includes(type)) return;
+    if (!/^\d+$/.test(id || "") || !/^\d+$/.test(index || "")) return;
+    if (!/^(all|[a-z]{2})$/.test(language || "")) return;
+
+    return showArtwork(
+      env,
+      query.message,
+      type,
+      id,
+      "poster",
+      Number(index),
+      Number(providerId || 0),
+      language
     );
   }
 
