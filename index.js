@@ -376,7 +376,7 @@ function normalizeOcrText(value) {
     .trim();
 }
 
-async function getArtworkOcr(env, item) {
+async function getArtworkOcr(env, item, allowScan = true) {
   if (!env.OCR_SPACE_API_KEY || !item.file_path) return null;
 
   try {
@@ -385,6 +385,7 @@ async function getArtworkOcr(env, item) {
     ).bind(item.file_path).first();
 
     if (cached) return cached.parsed_text;
+    if (!allowScan) return undefined;
 
     const imageUrl =
       `${TMDB_IMAGE}w500${item.file_path}`;
@@ -458,7 +459,7 @@ function artworkHasTitle(ocrText, titleCandidates) {
   return false;
 }
 
-async function sortArtworkByTitle(env, type, id, images) {
+async function sortArtworkByTitle(env, type, id, images, allowScan = true) {
   if (!env.OCR_SPACE_API_KEY || !images.length) return images;
 
   try {
@@ -481,11 +482,13 @@ async function sortArtworkByTitle(env, type, id, images) {
         const index = next++;
         if (index >= images.length) return;
 
-        const text = await getArtworkOcr(env, images[index]);
+        const text = await getArtworkOcr(env, images[index], allowScan);
 
         results[index] = {
           item: images[index],
-          matched: artworkHasTitle(text, titleCandidates)
+          matched: text === undefined
+            ? undefined
+            : artworkHasTitle(text, titleCandidates)
         };
       }
     }
@@ -507,7 +510,7 @@ async function sortArtworkByTitle(env, type, id, images) {
 
 async function showArtwork(
   env, message, type, id, category,
-  index = 0, providerId = 0, language = "all"
+  index = 0, providerId = 0, language = "all", ctx = null
 ) {
   const data = await tmdb(env, `/${type}/${id}/images`);
 
@@ -530,7 +533,18 @@ async function showArtwork(
   }
 
   if (category === "poster" || category === "backdrop") {
-    images = await sortArtworkByTitle(env, type, id, images);
+    const sortedImages = await sortArtworkByTitle(
+      env, type, id, images, false
+    );
+
+    if (sortedImages) {
+      images = sortedImages;
+    } else if (ctx) {
+      ctx.waitUntil(
+        sortArtworkByTitle(env, type, id, images, true)
+          .catch(error => console.log("Background OCR error:", error.message))
+      );
+    }
   }
 
   if (!images.length) {
@@ -1324,7 +1338,7 @@ async function handleCallback(env, ctx, query) {
     if (!/^\d+$/.test(id || "")) return;
     if (!["poster", "backdrop", "logo"].includes(category)) return;
 
-    return showArtwork(env, query.message, type, id, category, 0, Number(parts[5] || 0));
+    return showArtwork(env, query.message, type, id, category, 0, Number(parts[5] || 0), "all", ctx);
   }
 
   if (action === "img") {
@@ -1342,7 +1356,8 @@ async function handleCallback(env, ctx, query) {
       category,
       Number(index),
       Number(parts[5] || 0),
-      parts[6] || "all"
+      parts[6] || "all",
+      ctx
     );
   }
 
@@ -1371,7 +1386,8 @@ async function handleCallback(env, ctx, query) {
       "poster",
       Number(index),
       Number(providerId || 0),
-      language
+      language,
+      ctx
     );
   }
 
