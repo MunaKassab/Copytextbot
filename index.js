@@ -224,7 +224,15 @@ async function searchTitles(env, chatId, query, direct = false) {
 }
 
 async function showProviders(env, message, type, id) {
-  const data = await tmdb(env, `/${type}/${id}/watch/providers`);
+  let data;
+
+  try {
+    data = await tmdb(env, `/${type}/${id}/watch/providers`);
+  } catch (error) {
+    console.log("Provider loading error:", error.message);
+    return showCategories(env, message, type, id, 0);
+  }
+
   const country = data.results?.IN;
 
   const providers = [
