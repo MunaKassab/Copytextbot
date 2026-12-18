@@ -77,6 +77,15 @@ async function initDB(env) {
     )
   `).run();
 
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS tmdb_ocr_cache (
+      file_path TEXT PRIMARY KEY,
+      parsed_text TEXT NOT NULL,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
 }
 
 function extractMovieName(caption) {
@@ -350,6 +359,144 @@ async function showPosterLanguages(env, message, type, id, providerId = 0) {
   });
 }
 
+
+function normalizeOcrText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+async function getArtworkOcr(env, item) {
+  if (!env.OCR_SPACE_API_KEY || !item.file_path) return null;
+
+  try {
+    const cached = await env.DB.prepare(
+      "SELECT parsed_text FROM tmdb_ocr_cache WHERE file_path = ?"
+    ).bind(item.file_path).first();
+
+    if (cached) return cached.parsed_text;
+
+    const imageUrl =
+      `${TMDB_IMAGE}w500${item.file_path}`;
+
+    const body = new URLSearchParams({
+      apikey: env.OCR_SPACE_API_KEY,
+      url: imageUrl,
+      language: "eng",
+      isOverlayRequired: "false",
+      scale: "true"
+    });
+
+    const response = await fetch(
+      "https://api.ocr.space/parse/image",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body
+      }
+    );
+
+    if (!response.ok) return null;
+
+    const result = await response.json();
+
+    if (result.IsErroredOnProcessing ||
+        !result.ParsedResults) return null;
+
+    const parsedText = result.ParsedResults
+      .map(x => x.ParsedText || "")
+      .join(" ");
+
+    await env.DB.prepare(`
+      INSERT OR REPLACE INTO tmdb_ocr_cache
+      (file_path, parsed_text)
+      VALUES (?, ?)
+    `).bind(item.file_path, parsedText).run();
+
+    return parsedText;
+  } catch (error) {
+    console.log("OCR error:", error.message);
+    return null;
+  }
+}
+
+function artworkHasTitle(ocrText, titleCandidates) {
+  const text = normalizeOcrText(ocrText);
+  if (!text) return false;
+
+  for (const candidate of titleCandidates) {
+    const normalized = normalizeOcrText(candidate);
+    if (!normalized) continue;
+
+    if (text.includes(normalized)) return true;
+
+    const words = normalized.split(/\s+/)
+      .filter(word => word.length >= 2);
+
+    if (!words.length) continue;
+
+    const matched = words.filter(word => text.includes(word)).length;
+
+    if (words.length === 1 && matched === 1) return true;
+
+    if (words.length > 1 &&
+        matched >= Math.ceil(words.length * 0.6)) return true;
+  }
+
+  return false;
+}
+
+async function sortArtworkByTitle(env, type, id, images) {
+  if (!env.OCR_SPACE_API_KEY || !images.length) return images;
+
+  try {
+    const details = await tmdb(env, `/${type}/${id}`);
+
+    const titleCandidates = [
+      details.title,
+      details.name,
+      details.original_title,
+      details.original_name
+    ].filter(Boolean);
+
+    if (!titleCandidates.length) return images;
+
+    const results = new Array(images.length);
+    let next = 0;
+
+    async function worker() {
+      while (true) {
+        const index = next++;
+        if (index >= images.length) return;
+
+        const text = await getArtworkOcr(env, images[index]);
+
+        results[index] = {
+          item: images[index],
+          matched: artworkHasTitle(text, titleCandidates)
+        };
+      }
+    }
+
+    await Promise.all([
+      worker(),
+      worker()
+    ]);
+
+    return results
+      .sort((a, b) => Number(b.matched) - Number(a.matched))
+      .map(result => result.item);
+
+  } catch (error) {
+    console.log("Artwork title sorting error:", error.message);
+    return images;
+  }
+}
+
 async function showArtwork(
   env, message, type, id, category,
   index = 0, providerId = 0, language = "all"
@@ -370,6 +517,12 @@ async function showArtwork(
     if (language !== "all") {
       images = images.filter(item => item.iso_639_1 === language);
     }
+  } else if (category === "backdrop") {
+    images = uniqueArtwork(images);
+  }
+
+  if (category === "poster" || category === "backdrop") {
+    images = await sortArtworkByTitle(env, type, id, images);
   }
 
   if (!images.length) {
