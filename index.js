@@ -48,6 +48,35 @@ async function initDB(env) {
       movie_name TEXT NOT NULL
     )
   `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS custom_buttons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS rename_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'collecting',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS rename_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL,
+      original_name TEXT NOT NULL,
+      renamed_name TEXT NOT NULL
+    )
+  `).run();
+
 }
 
 function extractMovieName(caption) {
@@ -380,9 +409,14 @@ async function startBot(env, message) {
       commands: [
         { command: "start", description: "Welcome" },
         { command: "post", description: "Start movie batch" },
-        { command: "done", description: "Finish batch" },
-        { command: "cancel", description: "Cancel batch" },
+        { command: "done", description: "Finish movie batch" },
+        { command: "cancel", description: "Cancel movie batch" },
         { command: "myid", description: "Show my ID" },
+        { command: "addbutton", description: "Add custom button" },
+        { command: "buttons", description: "Show custom buttons" },
+        { command: "removebutton", description: "Remove custom button" },
+        { command: "rename", description: "Start rename batch" },
+        { command: "renamedone", description: "Finish rename batch" },
         { command: "p", description: "Search movie and OTT" },
         { command: "tmdb", description: "Direct TMDB search" },
         { command: "ythl", description: "YouTube thumbnail" }
@@ -397,9 +431,14 @@ async function startBot(env, message) {
     message.chat.id,
     "Welcome to Filme Duniya Bot! 🎬\n\n" +
     "/post - Start movie batch\n" +
-    "/done - Finish batch\n" +
-    "/cancel - Cancel batch\n" +
-    "/myid - Show your ID\n\n" +
+    "/done - Finish movie batch\n" +
+    "/cancel - Cancel movie batch\n" +
+    "/myid - Show your ID\n" +
+    "/addbutton Name | Link - Add button\n" +
+    "/buttons - Show buttons\n" +
+    "/removebutton ID - Remove button\n" +
+    "/rename - Start rename batch\n" +
+    "/renamedone - Finish rename batch\n\n" +
     "/p Movie Name - Search with OTT selection\n" +
     "/tmdb Movie Name - Direct TMDB search\n" +
     "/ythl YouTube Link - Get thumbnail\n\n" +
@@ -410,6 +449,285 @@ async function startBot(env, message) {
 /* =========================
    ORIGINAL BATCH SYSTEM
 ========================= */
+
+async function addCustomButton(env, message, text) {
+  const parts = text.split("|");
+  const name = (parts[0] || "").trim();
+  const url = (parts[1] || "").trim();
+
+  if (!name || !url) {
+    return reply(
+      env,
+      message.chat.id,
+      "❌ Format:\n/addbutton Button Name | https://example.com"
+    );
+  }
+
+  try {
+    const parsed = new URL(url);
+    if (!["https:", "http:"].includes(parsed.protocol)) {
+      throw new Error("Invalid URL");
+    }
+  } catch {
+    return reply(env, message.chat.id, "❌ Please enter a valid http/https link.");
+  }
+
+  const result = await env.DB.prepare(`
+    INSERT INTO custom_buttons (name, url)
+    VALUES (?, ?)
+  `).bind(name.substring(0, 64), url).run();
+
+  await reply(
+    env,
+    message.chat.id,
+    `✅ Button added!\n\nID: ${result.meta.last_row_id}\nName: ${name}`
+  );
+}
+
+async function showCustomButtons(env, message) {
+  const result = await env.DB.prepare(`
+    SELECT id, name, url FROM custom_buttons ORDER BY id ASC
+  `).all();
+
+  if (!result.results.length) {
+    return reply(env, message.chat.id, "No custom buttons found.");
+  }
+
+  const list = result.results.map(button =>
+    `ID: ${button.id}\nName: ${button.name}\nLink: ${button.url}`
+  );
+
+  await reply(env, message.chat.id, "🔘 CUSTOM BUTTONS\n\n" + list.join("\n\n"));
+}
+
+async function removeCustomButton(env, message, text) {
+  const id = Number(text.trim());
+
+  if (!Number.isInteger(id) || id <= 0) {
+    return reply(env, message.chat.id, "❌ Use: /removebutton ID");
+  }
+
+  const existing = await env.DB.prepare(`
+    SELECT id FROM custom_buttons WHERE id = ?
+  `).bind(id).first();
+
+  if (!existing) {
+    return reply(env, message.chat.id, "❌ Button ID not found.");
+  }
+
+  await env.DB.prepare(`
+    DELETE FROM custom_buttons WHERE id = ?
+  `).bind(id).run();
+
+  await reply(env, message.chat.id, `✅ Button ${id} removed.`);
+}
+
+async function getCustomButtonRows(env) {
+  const result = await env.DB.prepare(`
+    SELECT name, url FROM custom_buttons ORDER BY id ASC
+  `).all();
+
+  return result.results.map(button => [
+    { text: button.name, url: button.url }
+  ]);
+}
+
+// RENAME BATCH FEATURE
+
+async function renameFilename(env, message, args) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  // Start rename batch
+  if (!args) {
+    const active = await env.DB.prepare(`
+      SELECT id FROM rename_batches
+      WHERE user_id = ? AND status = 'collecting'
+      ORDER BY id DESC LIMIT 1
+    `).bind(userId).first();
+
+    if (active) {
+      return reply(
+        env,
+        chatId,
+        "⚠️ Rename batch already active.\nSend files or use /renamedone."
+      );
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO rename_batches (user_id, chat_id, status)
+      VALUES (?, ?, 'collecting')
+    `).bind(userId, chatId).run();
+
+    return reply(
+      env,
+      chatId,
+      "✅ RENAME BATCH STARTED!\n\n" +
+      "Ab maximum 50 video/document files bhejo.\n\n" +
+      "Finish karne ke liye: /renamedone"
+    );
+  }
+
+  // Keep old single filename behavior
+  const renamed = args.replace(/_/g, " ");
+
+  await reply(
+    env,
+    chatId,
+    `✅ Renamed filename:\n\n${renamed}`
+  );
+}
+
+async function finishRenameBatch(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const batch = await env.DB.prepare(`
+    SELECT id FROM rename_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return reply(
+      env,
+      chatId,
+      "❌ No active rename batch.\nFirst send /rename."
+    );
+  }
+
+  const files = await env.DB.prepare(`
+    SELECT renamed_name
+    FROM rename_files
+    WHERE batch_id = ?
+    ORDER BY id ASC
+  `).bind(batch.id).all();
+
+  if (!files.results.length) {
+    return reply(env, chatId, "❌ No files received in this batch.");
+  }
+
+  await env.DB.prepare(`
+    UPDATE rename_batches
+    SET status = 'completed'
+    WHERE id = ?
+  `).bind(batch.id).run();
+
+  const lines = files.results.map((file, index) =>
+    `${index + 1}. ${file.renamed_name}`
+  );
+
+  let output =
+    `✅ RENAME COMPLETED!\n\nTotal Files: ${lines.length}\n\n`;
+
+  for (const line of lines) {
+    if ((output + line + "\n").length > 3500) {
+      await reply(env, chatId, output);
+      output = "";
+    }
+
+    output += line + "\n";
+  }
+
+  if (output) {
+    await reply(env, chatId, output);
+  }
+}
+
+async function collectRenameFile(env, message) {
+  const userId = String(message.from.id);
+  const chatId = String(message.chat.id);
+
+  const batch = await env.DB.prepare(`
+    SELECT id FROM rename_batches
+    WHERE user_id = ? AND status = 'collecting'
+    ORDER BY id DESC LIMIT 1
+  `).bind(userId).first();
+
+  if (!batch) {
+    return false;
+  }
+
+  const file = message.document || message.video;
+
+  if (!file) {
+    return false;
+  }
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM rename_files
+    WHERE batch_id = ?
+  `).bind(batch.id).first();
+
+  if (count.total >= 50) {
+    await reply(
+      env,
+      chatId,
+      "⚠️ Maximum 50 files reached.\nAb /renamedone bhejo."
+    );
+
+    return true;
+  }
+
+  const originalName =
+    file.file_name ||
+    message.caption ||
+    "Unknown";
+
+  const renamedName = originalName.replace(/_/g, " ");
+
+  await env.DB.prepare(`
+    INSERT INTO rename_files (
+      batch_id,
+      original_name,
+      renamed_name
+    )
+    VALUES (?, ?, ?)
+  `).bind(
+    batch.id,
+    originalName,
+    renamedName
+  ).run();
+
+  await reply(
+    env,
+    chatId,
+    `✅ File ${count.total + 1}/50 added.\n\n${renamedName}`
+  );
+
+  return true;
+}
+
+// ORIGINAL DOCUMENT HANDLER
+
+async function renameDocument(env, message) {
+  const document = message.document;
+
+  if (!document) return;
+
+  const originalName = document.file_name || "file";
+  const renamed = originalName.replace(/_/g, " ");
+
+  try {
+    await telegram(env, "sendDocument", {
+      chat_id: message.chat.id,
+      document: document.file_id,
+      caption: message.caption || "",
+      reply_markup: undefined
+    });
+
+    await reply(
+      env,
+      message.chat.id,
+      `✅ File received.\nFilename: ${renamed}\n\nNote: Telegram Bot API does not let a bot rename an existing file by reusing its file_id.`
+    );
+  } catch (error) {
+    console.log("Document error:", error.message);
+    await reply(env, message.chat.id, "❌ Document processing failed.");
+  }
+}
+
 
 async function startBatch(env, message) {
   const userId = String(message.from.id);
@@ -551,6 +869,8 @@ async function publishBatch(env, batchId) {
 
   if (!batch) throw new Error("Batch not found");
 
+  const customRows = await getCustomButtonRows(env);
+
   const posts = await env.DB.prepare(`
     SELECT file_id, caption, movie_name
     FROM bot_posts WHERE batch_id = ?
@@ -570,7 +890,8 @@ async function publishBatch(env, batchId) {
         [
           { text: "👥 Open Group", url: GROUP_LINK },
           { text: "🚀 Search Now", url: BOT_LINK }
-        ]
+        ],
+        ...customRows
       ]
     };
 
@@ -789,6 +1110,8 @@ export default {
         ownerId: OWNER_ID,
         databaseConnected: !!env.DB,
         hasPhoto: !!update.message?.photo,
+        hasDocument: !!update.message?.document,
+        hasVideo: !!update.message?.video,
         hasCallback: !!update.callback_query
       });
 
@@ -828,6 +1151,16 @@ export default {
         await finishBatch(env, message);
       } else if (command === "/cancel") {
         await cancelBatch(env, message);
+      } else if (command === "/addbutton") {
+        await addCustomButton(env, message, args);
+      } else if (command === "/buttons") {
+        await showCustomButtons(env, message);
+      } else if (command === "/removebutton") {
+        await removeCustomButton(env, message, args);
+      } else if (command === "/rename") {
+        await renameFilename(env, message, args);
+      } else if (command === "/renamedone") {
+        await finishRenameBatch(env, message);
       } else if (command === "/myid") {
         await reply(env, message.chat.id, `Your Telegram ID: ${message.from.id}`);
       } else if (command === "/p" || command === "/tmdb") {
@@ -841,6 +1174,12 @@ export default {
           await reply(env, message.chat.id, "❌ YouTube link bhejo.\nExample: /ythl https://youtu.be/VIDEO_ID");
         } else {
           await sendYoutubeThumbnail(env, message, args);
+        }
+      } else if (message.document || message.video) {
+        const collected = await collectRenameFile(env, message);
+
+        if (!collected && message.document) {
+          await renameDocument(env, message);
         }
       } else if (message.photo) {
         await receivePhoto(env, message);
