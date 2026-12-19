@@ -134,6 +134,14 @@ async function registerAutoDelete(env, chatId, sentMessage) {
 
   try {
     await env.DB.prepare(`
+      DELETE FROM auto_delete_messages
+      WHERE chat_id = ? AND message_id = ?
+    `).bind(
+      String(chatId),
+      Number(sentMessage.message_id)
+    ).run();
+
+    await env.DB.prepare(`
       INSERT INTO auto_delete_messages (chat_id, message_id, delete_at)
       VALUES (?, ?, ?)
     `).bind(
@@ -633,24 +641,19 @@ async function showArtwork(
     } else {
       if (cachedOrder) artworkOrderCache.delete(orderKey);
 
-      const dbSorted = await sortArtworkByTitle(
-        env, type, id, images, false
-      );
-
-      if (dbSorted) {
-        images = dbSorted;
-
-        artworkOrderCache.set(orderKey, {
-          filePaths: images.map(item => item.file_path),
-          expiresAt: Date.now() + 300000
-        });
-      } else if (ctx && !artworkSortPending.has(orderKey)) {
+      // Keep Next/Previous fast. OCR sorting runs in background.
+      if (
+        ctx &&
+        env.OCR_SPACE_API_KEY &&
+        !artworkSortPending.has(orderKey)
+      ) {
         artworkSortPending.add(orderKey);
+        const imagesForSorting = [...images];
 
         ctx.waitUntil((async () => {
           try {
             const sorted = await sortArtworkByTitle(
-              env, type, id, images, true
+              env, type, id, imagesForSorting, true
             );
 
             if (sorted) {
@@ -729,7 +732,7 @@ async function showArtwork(
     ? (language === "all" ? "All Languages" : posterLanguageName(language))
     : "";
 
-  return telegram(env, "editMessageMedia", {
+  const updatedMessage = await telegram(env, "editMessageMedia", {
     chat_id: message.chat.id,
     message_id: message.message_id,
     media: {
@@ -745,6 +748,10 @@ async function showArtwork(
     },
     reply_markup: { inline_keyboard: keyboard }
   });
+
+  // Restart the 10-minute expiry after artwork navigation.
+  await registerAutoDelete(env, message.chat.id, updatedMessage);
+  return updatedMessage;
 }
 
 /* =========================
