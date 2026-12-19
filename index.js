@@ -129,7 +129,13 @@ const IMAGE_DELETE_NOTICE =
   "(Due to Copyright Issues)\n\n" +
   "Please save the image";
 
-async function registerAutoDelete(env, chatId, sentMessage) {
+const ARTWORK_DELETE_NOTICE =
+  "\n\n⚠️ Alert\n\n" +
+  "This image will be deleted in 5 mins 🫥\n" +
+  "(Due to Copyright Issues)\n\n" +
+  "Please save the image";
+
+async function registerAutoDelete(env, chatId, sentMessage, minutes = 10) {
   if (!sentMessage?.message_id) return;
 
   try {
@@ -147,7 +153,7 @@ async function registerAutoDelete(env, chatId, sentMessage) {
     `).bind(
       String(chatId),
       Number(sentMessage.message_id),
-      Date.now() + 10 * 60 * 1000
+      Date.now() + minutes * 60 * 1000
     ).run();
   } catch (error) {
     console.log("Auto-delete scheduling error:", error.message);
@@ -417,6 +423,7 @@ function posterLanguageName(code) {
 
 async function showPosterLanguages(env, message, type, id, providerId = 0) {
   const data = await tmdb(env, `/${type}/${id}/images`);
+
   const posters = uniqueArtwork(data.posters || []);
 
   const languages = [...new Set(
@@ -606,6 +613,26 @@ async function showArtwork(
 ) {
   const data = await tmdb(env, `/${type}/${id}/images`);
 
+  let movieTitle = "Unknown Title";
+  let releaseYear = "";
+
+  try {
+    const details = await tmdb(env, `/${type}/${id}`);
+    movieTitle = details.title || details.name || movieTitle;
+
+    const releaseDate = details.release_date || details.first_air_date || "";
+    releaseYear = releaseDate ? releaseDate.slice(0, 4) : "";
+  } catch (error) {
+    console.log("Artwork title lookup error:", error.message);
+  }
+
+  const artworkTypeLabel = category === "poster"
+    ? "Portrait"
+    : category === "backdrop"
+      ? "Landscape"
+      : "Logo";
+
+
   const key = category === "poster"
     ? "posters"
     : category === "backdrop"
@@ -739,18 +766,18 @@ async function showArtwork(
       type: "photo",
       media: imageUrl,
       caption:
-        `🎬 ${mediaLabel(type)} Artwork\n` +
-        `🖼️ Type: ${category}\n` +
+        `🎬 ${mediaLabel(type)}: ${movieTitle}${releaseYear ? ` (${releaseYear})` : ""}\n` +
+        `🖼️ Type: ${artworkTypeLabel}\n` +
         (category === "poster" ? `🌐 Language: ${languageLabel}\n` : "") +
         `📄 Image: ${position + 1}/${images.length}\n\n` +
         TMDB_NOTICE +
-        IMAGE_DELETE_NOTICE
+        ARTWORK_DELETE_NOTICE
     },
     reply_markup: { inline_keyboard: keyboard }
   });
 
-  // Restart the 10-minute expiry after artwork navigation.
-  await registerAutoDelete(env, message.chat.id, updatedMessage);
+  // Restart the 5-minute expiry after artwork navigation.
+  await registerAutoDelete(env, message.chat.id, updatedMessage, 5);
   return updatedMessage;
 }
 
