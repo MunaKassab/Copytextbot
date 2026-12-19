@@ -861,15 +861,77 @@ async function sendYoutubeThumbnail(env, message, input) {
    BOT START
 ========================= */
 
+async function requestWorkerRedeploy(env, message) {
+  if (!env.GITHUB_TOKEN) {
+    return reply(env, message.chat.id, "❌ GITHUB_TOKEN secret missing.");
+  }
+
+  try {
+    const response = await fetch(
+      "https://api.github.com/repos/MunaKassab/Copytextbot/actions/workflows/deploy.yml/dispatches",
+      {
+        method: "POST",
+        headers: {
+          "Accept": "application/vnd.github+json",
+          "Authorization": `Bearer ${env.GITHUB_TOKEN}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ ref: "main" })
+      }
+    );
+
+    if (!response.ok) {
+      const error = await response.text();
+      console.log("GitHub restart error:", error);
+      return reply(env, message.chat.id, "❌ Deployment request failed.");
+    }
+
+    await reply(
+      env,
+      message.chat.id,
+      "⏳ Restart request sent. Deployment complete hone par confirmation milega."
+    );
+  } catch (error) {
+    console.log("Restart error:", error.message);
+    await reply(env, message.chat.id, "❌ Restart request failed.");
+  }
+}
+
+async function showCommandList(env, message) {
+  await reply(
+    env,
+    message.chat.id,
+    "Bot ke sare commands.\n\n" +
+    "/post - Start movie batch\n" +
+    "/done - Finish movie batch\n" +
+    "/cancel - Cancel movie batch\n" +
+    "/myid - Show your ID\n" +
+    "/addbutton Name | Link - Add button\n" +
+    "/buttons - Show buttons\n" +
+    "/removebutton ID - Remove button\n" +
+    "/rename - Start rename batch\n" +
+    "/renamedone - Finish rename batch\n\n" +
+    "/p Movie Name - Search with OTT selection\n" +
+    "/tmdb Movie Name - Direct TMDB search\n" +
+    "/y YouTube Link - Get thumbnail\n\n" +
+    "/restart - Redeploy bot\n" +
+    "/cmd_list - Show all commands"
+  );
+}
+
 async function startBot(env, message) {
   try {
     await telegram(env, "setMyCommands", {
+      scope: { type: "all_private_chats" },
       commands: [
         { command: "start", description: "Welcome" },
+        { command: "cmd_list", description: "Show all commands" },
+        { command: "restart", description: "Redeploy bot" },
         { command: "post", description: "Start movie batch" },
         { command: "done", description: "Finish movie batch" },
         { command: "cancel", description: "Cancel movie batch" },
-        { command: "myid", description: "Show my ID" },
+        { command: "myid", description: "Show your ID" },
         { command: "addbutton", description: "Add custom button" },
         { command: "buttons", description: "Show custom buttons" },
         { command: "removebutton", description: "Remove custom button" },
@@ -884,24 +946,7 @@ async function startBot(env, message) {
     console.log("Command menu error:", error.message);
   }
 
-  await reply(
-    env,
-    message.chat.id,
-    "Welcome to Filme Duniya Bot! 🎬\n\n" +
-    "/post - Start movie batch\n" +
-    "/done - Finish movie batch\n" +
-    "/cancel - Cancel movie batch\n" +
-    "/myid - Show your ID\n" +
-    "/addbutton Name | Link - Add button\n" +
-    "/buttons - Show buttons\n" +
-    "/removebutton ID - Remove button\n" +
-    "/rename - Start rename batch\n" +
-    "/renamedone - Finish rename batch\n\n" +
-    "/p Movie Name - Search with OTT selection\n" +
-    "/tmdb Movie Name - Direct TMDB search\n" +
-    "/y YouTube Link - Get thumbnail\n\n" +
-    TMDB_NOTICE
-  );
+  await reply(env, message.chat.id, "Welcome To Filmi Duniya Boy.");
 }
 
 /* =========================
@@ -1680,19 +1725,29 @@ export default {
         return new Response("OK");
       }
 
+      const text = (message.text || "").trim();
+      const command = text.split(/\s+/)[0].split("@")[0].toLowerCase();
+
+      if (command.startsWith("/") && message.chat?.type !== "private") {
+        console.log("Command ignored outside private chat:", command);
+        return new Response("OK");
+      }
+
       if (String(message.from.id) !== OWNER_ID) {
         console.log("Message ignored: owner ID mismatch", message.from.id);
         return new Response("OK");
       }
 
-      const text = (message.text || "").trim();
-      const command = text.split(/\s+/)[0].split("@")[0].toLowerCase();
       const args = text.substring(text.split(/\s+/)[0].length).trim();
 
       console.log("COMMAND RECEIVED:", command || "(no text)");
 
       if (command === "/start") {
         await startBot(env, message);
+      } else if (command === "/cmd_list") {
+        await showCommandList(env, message);
+      } else if (command === "/restart") {
+        await requestWorkerRedeploy(env, message);
       } else if (command === "/post") {
         await startBatch(env, message);
       } else if (command === "/done") {
