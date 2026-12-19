@@ -6,3 +6,6 @@ compatibility_date = "2026-12-03"
 binding = "DB"
 database_name = "Capytextbot"
 database_id = "383cf1b1-e900-4cb1-94d9-1fd2462899fe"
+
+[triggers]
+crons = ["* * * * *"]
