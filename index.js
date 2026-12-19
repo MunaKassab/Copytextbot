@@ -86,6 +86,20 @@ async function initDB(env) {
     )
   `).run();
 
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS auto_delete_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id TEXT NOT NULL,
+      message_id INTEGER NOT NULL,
+      delete_at INTEGER NOT NULL
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_auto_delete_due
+    ON auto_delete_messages(delete_at)
+  `).run();
+
 }
 
 function extractMovieName(caption) {
@@ -107,6 +121,29 @@ async function reply(env, chatId, text, extra = {}) {
     text,
     ...extra
   });
+}
+
+const IMAGE_DELETE_NOTICE =
+  "\n\n⚠️ Alert\n\n" +
+  "This image will be deleted in 10 mins 🫥\n" +
+  "(Due to Copyright Issues)\n\n" +
+  "Please save the image";
+
+async function registerAutoDelete(env, chatId, sentMessage) {
+  if (!sentMessage?.message_id) return;
+
+  try {
+    await env.DB.prepare(`
+      INSERT INTO auto_delete_messages (chat_id, message_id, delete_at)
+      VALUES (?, ?, ?)
+    `).bind(
+      String(chatId),
+      Number(sentMessage.message_id),
+      Date.now() + 10 * 60 * 1000
+    ).run();
+  } catch (error) {
+    console.log("Auto-delete scheduling error:", error.message);
+  }
 }
 
 /* =========================
@@ -238,12 +275,13 @@ async function searchTitles(env, chatId, query, direct = false) {
   const imagePath = first.poster_path || first.backdrop_path;
   const imageUrl = `${TMDB_IMAGE}w500${imagePath}`;
 
-  await telegram(env, "sendPhoto", {
+  const sent = await telegram(env, "sendPhoto", {
     chat_id: chatId,
     photo: imageUrl,
-    caption: `🔎 TMDB results for: ${query}\n\nSelect the correct title below.\n\n${TMDB_NOTICE}`,
+    caption: `🔎 TMDB results for: ${query}\n\nSelect the correct title below.\n\n${TMDB_NOTICE}${IMAGE_DELETE_NOTICE}`,
     reply_markup: { inline_keyboard: keyboard }
   });
+  await registerAutoDelete(env, chatId, sent);
 }
 
 async function showProviders(env, message, type, id) {
@@ -310,15 +348,31 @@ async function showCategories(env, message, type, id, providerId = 0) {
     ? "All Platforms"
     : "Selected OTT provider";
 
+  let portraitCount = 0;
+  let landscapeCount = 0;
+  let logoCount = 0;
+
+  try {
+    const artwork = await tmdb(env, `/${type}/${id}/images`);
+    portraitCount = uniqueArtwork(artwork.posters || []).length;
+    landscapeCount = uniqueArtwork(artwork.backdrops || []).length;
+    logoCount = uniqueArtwork(artwork.logos || []).length;
+  } catch (error) {
+    console.log("Artwork count loading error:", error.message);
+  }
+
   await telegram(env, "editMessageCaption", {
     chat_id: message.chat.id,
     message_id: message.message_id,
-    caption: `🎨 Artwork categories\n\nPlatform filter: ${providerText}\n\nChoose artwork type:\n\n${TMDB_NOTICE}`,
+    caption:
+      `🎨 Artwork categories\n\nPlatform filter: ${providerText}\n\n` +
+      "Choose artwork type:\n\n" +
+      TMDB_NOTICE,
     reply_markup: {
       inline_keyboard: [
-        [{ text: "🖼️ Posters", callback_data: `art|${type}|${id}|poster|0|${providerId}` }],
-        [{ text: "🌄 Backdrops", callback_data: `art|${type}|${id}|backdrop|0|${providerId}` }],
-        [{ text: "🏷️ Logos", callback_data: `art|${type}|${id}|logo|0|${providerId}` }],
+        [{ text: `🖼️ Portrait (${portraitCount})`, callback_data: `art|${type}|${id}|poster|0|${providerId}` }],
+        [{ text: `🌄 Landscape (${landscapeCount})`, callback_data: `art|${type}|${id}|backdrop|0|${providerId}` }],
+        [{ text: `🏷️ Logos (${logoCount})`, callback_data: `art|${type}|${id}|logo|0|${providerId}` }],
         [{ text: "⬅️ Back", callback_data: `back|${type}|${id}` }]
       ]
     }
@@ -686,7 +740,8 @@ async function showArtwork(
         `🖼️ Type: ${category}\n` +
         (category === "poster" ? `🌐 Language: ${languageLabel}\n` : "") +
         `📄 Image: ${position + 1}/${images.length}\n\n` +
-        TMDB_NOTICE
+        TMDB_NOTICE +
+        IMAGE_DELETE_NOTICE
     },
     reply_markup: { inline_keyboard: keyboard }
   });
@@ -730,18 +785,22 @@ async function sendYoutubeThumbnail(env, message, input) {
     return reply(
       env,
       chatId,
-      "❌ Invalid YouTube link.\n\nExample:\n/ythl https://youtu.be/VIDEO_ID"
+      "❌ Invalid YouTube link.\n\nExample:\n/y https://youtu.be/VIDEO_ID"
     );
   }
 
   const maxres = `https://img.youtube.com/vi/${id}/maxresdefault.jpg`;
   const high = `https://img.youtube.com/vi/${id}/hqdefault.jpg`;
+  const caption =
+    `🎬 YouTube Thumbnail\n\nVideo ID: ${id}${IMAGE_DELETE_NOTICE}`;
+
+  let sent;
 
   try {
-    await telegram(env, "sendPhoto", {
+    sent = await telegram(env, "sendPhoto", {
       chat_id: chatId,
       photo: maxres,
-      caption: `🎬 YouTube Thumbnail\n\nVideo ID: ${id}`,
+      caption,
       reply_markup: {
         inline_keyboard: [[
           { text: "🌐 Open Thumbnail", url: maxres }
@@ -749,10 +808,10 @@ async function sendYoutubeThumbnail(env, message, input) {
       }
     });
   } catch (error) {
-    await telegram(env, "sendPhoto", {
+    sent = await telegram(env, "sendPhoto", {
       chat_id: chatId,
       photo: high,
-      caption: `🎬 YouTube Thumbnail\n\nVideo ID: ${id}`,
+      caption,
       reply_markup: {
         inline_keyboard: [[
           { text: "🌐 Open Thumbnail", url: high }
@@ -760,6 +819,8 @@ async function sendYoutubeThumbnail(env, message, input) {
       }
     });
   }
+
+  await registerAutoDelete(env, chatId, sent);
 }
 
 /* =========================
@@ -782,7 +843,7 @@ async function startBot(env, message) {
         { command: "renamedone", description: "Finish rename batch" },
         { command: "p", description: "Search movie and OTT" },
         { command: "tmdb", description: "Direct TMDB search" },
-        { command: "ythl", description: "YouTube thumbnail" }
+        { command: "y", description: "YouTube thumbnail" }
       ]
     });
   } catch (error) {
@@ -804,7 +865,7 @@ async function startBot(env, message) {
     "/renamedone - Finish rename batch\n\n" +
     "/p Movie Name - Search with OTT selection\n" +
     "/tmdb Movie Name - Direct TMDB search\n" +
-    "/ythl YouTube Link - Get thumbnail\n\n" +
+    "/y YouTube Link - Get thumbnail\n\n" +
     TMDB_NOTICE
   );
 }
@@ -1496,6 +1557,45 @@ async function ensureDB(env) {
   await dbInitPromise;
 }
 
+async function cleanupExpiredImages(env) {
+  const due = await env.DB.prepare(`
+    SELECT id, chat_id, message_id
+    FROM auto_delete_messages
+    WHERE delete_at <= ?
+    ORDER BY delete_at ASC
+    LIMIT 50
+  `).bind(Date.now()).all();
+
+  for (const item of (due.results || [])) {
+    let removeRecord = false;
+
+    try {
+      await telegram(env, "deleteMessage", {
+        chat_id: item.chat_id,
+        message_id: item.message_id
+      });
+      removeRecord = true;
+    } catch (error) {
+      const message = String(error.message || "").toLowerCase();
+      console.log("Auto-delete Telegram error:", error.message);
+
+      if (
+        message.includes("message to delete not found") ||
+        message.includes("message can't be deleted") ||
+        message.includes("message_id_invalid")
+      ) {
+        removeRecord = true;
+      }
+    }
+
+    if (removeRecord) {
+      await env.DB.prepare(
+        "DELETE FROM auto_delete_messages WHERE id = ?"
+      ).bind(item.id).run();
+    }
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method !== "POST") {
@@ -1583,9 +1683,9 @@ export default {
         } else {
           await searchTitles(env, message.chat.id, args, command === "/tmdb");
         }
-      } else if (command === "/ythl") {
+      } else if (command === "/y") {
         if (!args) {
-          await reply(env, message.chat.id, "❌ YouTube link bhejo.\nExample: /ythl https://youtu.be/VIDEO_ID");
+          await reply(env, message.chat.id, "❌ YouTube link bhejo.\nExample: /y https://youtu.be/VIDEO_ID");
         } else {
           await sendYoutubeThumbnail(env, message, args);
         }
@@ -1607,5 +1707,12 @@ export default {
 
       return new Response("Internal error", { status: 500 });
     }
+  },
+
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil((async () => {
+      await ensureDB(env);
+      await cleanupExpiredImages(env);
+    })());
   }
 };
